@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use image::ImageFormat;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,9 +37,28 @@ pub struct Stats {
     pub image_bytes: u64,
 }
 
+/// How much unpinned history to keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_age_ms: i64,
+    pub max_entries: usize,
+    pub max_image_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_age_ms: 7 * 24 * 60 * 60 * 1000,
+            max_entries: 500,
+            max_image_bytes: 500_000_000,
+        }
+    }
+}
+
 pub struct History {
     db: Connection,
     images: PathBuf,
+    recovered: Option<PathBuf>,
 }
 
 const SCHEMA_VERSION: i64 = 1;
@@ -69,8 +89,21 @@ impl History {
         private_file(&path, false)?;
         let images = dir.join("images");
         private_dir(&images)?;
-        let db = open_db(&path)?;
-        let history = Self { db, images };
+        let mut recovered = None;
+        let db = match open_db(&path) {
+            Err(Error::Db(e)) if is_damage(&e) => {
+                recovered = Some(set_aside(dir)?);
+                private_file(&path, false)?;
+                private_dir(&images)?;
+                open_db(&path)?
+            }
+            other => other?,
+        };
+        let history = Self {
+            db,
+            images,
+            recovered,
+        };
         history.remove_orphans()?;
         Ok(history)
     }
@@ -220,6 +253,32 @@ impl History {
         outcome
     }
 
+    /// Removes unpinned entries beyond the limits, oldest first.
+    pub fn prune(&mut self, l: &Limits, now: i64) -> Result<usize> {
+        let sql_int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let expired = self.remove(
+            "pinned = 0 AND copied_at < ?1",
+            [now.saturating_sub(l.max_age_ms)],
+        )?;
+        let surplus = self.remove(
+            "id IN (SELECT id FROM entries WHERE pinned = 0
+                    ORDER BY copied_at DESC, id DESC LIMIT -1 OFFSET ?1)",
+            [sql_int(l.max_entries as u64)],
+        )?;
+        let images = self.remove(
+            "id IN (SELECT id FROM (
+                SELECT id, sum(bytes) OVER (ORDER BY copied_at DESC, id DESC) AS total
+                FROM entries WHERE pinned = 0 AND kind = 'image') WHERE total > ?1)",
+            [sql_int(l.max_image_bytes)],
+        )?;
+        Ok(expired + surplus + images)
+    }
+
+    /// Where a damaged database was moved to when this one was opened.
+    pub fn recovered(&self) -> Option<&Path> {
+        self.recovered.as_deref()
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.db.query_row(
             "SELECT count(*), coalesce(sum(pinned), 0),
@@ -292,11 +351,19 @@ impl History {
 
 fn open_db(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(1))?;
     // Overwrite deleted rows, so cleared text does not linger in the file.
     db.pragma_update(None, "secure_delete", true)?;
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
-        SCHEMA_VERSION => {}
+        SCHEMA_VERSION => {
+            // Damage in later pages would otherwise fail every write from now on.
+            let state: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+            if state != "ok" {
+                let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+                return Err(rusqlite::Error::SqliteFailure(code, Some(state)).into());
+            }
+        }
         _ => {
             return Err(Error::Config(
                 "历史记录由更新版本的 copyferry 创建，请先升级".into(),
@@ -304,6 +371,29 @@ fn open_db(path: &Path) -> Result<Connection> {
         }
     }
     Ok(db)
+}
+
+fn is_damage(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase))
+}
+
+/// Renames a damaged database and its images. Returns the new database path.
+fn set_aside(dir: &Path) -> Result<PathBuf> {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let kept = dir.join(format!("history.damaged-{ms}.db"));
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let from = dir.join(format!("history.db{suffix}"));
+        if from.exists() {
+            std::fs::rename(from, dir.join(format!("history.damaged-{ms}.db{suffix}")))?;
+        }
+    }
+    std::fs::rename(dir.join("images"), dir.join(format!("images.damaged-{ms}")))?;
+    std::fs::rename(dir.join("history.db"), &kept)?;
+    Ok(kept)
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -499,5 +589,119 @@ mod tests {
         for (path, mode) in walk(d.path()) {
             assert_eq!(mode & 0o077, 0, "{path:?}");
         }
+    }
+
+    #[test]
+    fn prune_applies_each_limit_oldest_first() {
+        let (_d, mut h) = open();
+        let old = h.record(&t("old"), "mac", 0).unwrap();
+        let kept: Vec<_> = (0..3)
+            .map(|i| h.record(&t(&i.to_string()), "mac", 100 + i).unwrap())
+            .collect();
+        let l = Limits {
+            max_age_ms: 50,
+            max_entries: 2,
+            ..Limits::default()
+        };
+        assert_eq!(h.prune(&l, 102).unwrap(), 2);
+        assert!(h.content(old).unwrap().is_none());
+        assert_eq!(ids(&h.list(9).unwrap()), [kept[2], kept[1]]);
+    }
+
+    #[test]
+    fn image_limit_only_removes_images() {
+        let (_d, mut h) = open();
+        let text = h.record(&t("a"), "mac", 1).unwrap();
+        h.record(&image_content(2, 2), "mac", 2).unwrap();
+        let newer = image_content(3, 3);
+        let image = h.record(&newer, "mac", 3).unwrap();
+        let Content::Image(i) = &newer else { panic!() };
+        let l = Limits {
+            max_image_bytes: i.png.len() as u64,
+            ..Limits::default()
+        };
+        assert_eq!(h.prune(&l, 3).unwrap(), 1);
+        assert_eq!(ids(&h.list(9).unwrap()), [image, text]);
+    }
+
+    #[test]
+    fn pinned_entries_are_exempt() {
+        let (_d, mut h) = open();
+        let pinned = h.record(&t("pinned"), "mac", 0).unwrap();
+        h.set_pinned(pinned, true).unwrap();
+        let fresh = h.record(&t("fresh"), "mac", 100).unwrap();
+        let l = Limits {
+            max_age_ms: 50,
+            max_entries: 1,
+            ..Limits::default()
+        };
+        assert_eq!(h.prune(&l, 100).unwrap(), 0);
+        assert_eq!(ids(&h.list(9).unwrap()), [pinned, fresh]);
+    }
+
+    #[test]
+    fn clock_moving_back_keeps_new_entries() {
+        let (_d, mut h) = open();
+        h.record(&t("a"), "mac", 1_000_000).unwrap();
+        assert_eq!(h.prune(&Limits::default(), 5).unwrap(), 0);
+    }
+
+    #[test]
+    fn damaged_database_is_kept_and_replaced() {
+        let junk = b"this is not a database, but keep it";
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("history.db"), junk).unwrap();
+        let mut h = History::open(d.path()).unwrap();
+        assert_eq!(std::fs::read(h.recovered().unwrap()).unwrap(), junk);
+        h.record(&t("works"), "mac", 1).unwrap();
+        drop(h);
+        let h = History::open(d.path()).unwrap();
+        assert!(h.recovered().is_none());
+        assert_eq!(h.list(9).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn damage_past_the_header_is_found_and_images_are_kept() {
+        let (d, mut h) = open();
+        h.record(&image_content(2, 2), "mac", 1).unwrap();
+        for i in 0..200 {
+            h.record(&t(&format!("{i} {}", "x".repeat(200))), "mac", i)
+                .unwrap();
+        }
+        drop(h);
+        let db = d.path().join("history.db");
+        let mut bytes = std::fs::read(&db).unwrap();
+        let end = bytes.len();
+        bytes[end / 2..].fill(0xa5);
+        std::fs::write(&db, &bytes).unwrap();
+        let h = History::open(d.path()).unwrap();
+        assert_eq!(std::fs::read(h.recovered().unwrap()).unwrap(), bytes);
+        let pngs = walk(d.path())
+            .into_iter()
+            .filter(|(p, _)| p.extension().is_some_and(|e| e == "png"));
+        assert_eq!(pngs.count(), 2);
+    }
+
+    #[test]
+    fn a_newer_database_is_refused_and_left_alone() {
+        let (d, h) = open();
+        h.db.pragma_update(None, "user_version", 2).unwrap();
+        drop(h);
+        assert!(matches!(History::open(d.path()), Err(Error::Config(_))));
+        assert_eq!(files(d.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_busy_database_is_not_replaced() {
+        let (d, h) = open();
+        h.db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(matches!(History::open(d.path()), Err(Error::Db(_))));
+        h.db.execute_batch("COMMIT").unwrap();
+        assert!(d.path().join("history.db").exists());
+        assert!(
+            files(d.path())
+                .iter()
+                .all(|p| !p.to_string_lossy().contains("damaged"))
+        );
     }
 }
