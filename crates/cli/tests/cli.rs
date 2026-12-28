@@ -289,3 +289,19 @@ fn closed_output_is_not_an_error() {
     let out = child.wait_with_output().unwrap();
     assert_eq!((out.status.code(), stderr(&out).as_str()), (Some(0), ""));
 }
+
+#[test]
+fn autostart_refuses_a_build_directory() {
+    let dir = private_dir();
+    let home = private_dir();
+    let run = |arg| {
+        let mut c = command(dir.path(), &["autostart", arg]);
+        c.env("HOME", home.path()).output().unwrap()
+    };
+    let out = run("on");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!stderr(&out).is_empty());
+    let out = run("status");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("未启用"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}

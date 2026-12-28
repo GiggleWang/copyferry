@@ -1,5 +1,6 @@
 //! `copyferry`: the command line client and the background service.
 
+mod autostart;
 mod daemon;
 mod render;
 
@@ -59,6 +60,11 @@ enum Command {
     Resume,
     #[command(about = "查看运行状态")]
     Status,
+    #[command(about = "登录后自动启动后台服务")]
+    Autostart {
+        #[arg(value_enum, value_name = "操作")]
+        action: Autostart,
+    },
     #[command(about = "在前台运行后台服务")]
     Daemon {
         #[cfg(feature = "test-util")]
@@ -92,6 +98,16 @@ enum PauseLength {
     Quarter,
     #[value(name = "1h", help = "1 小时")]
     Hour,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Autostart {
+    #[value(help = "启用，并立即启动")]
+    On,
+    #[value(help = "停用，并停止服务，历史保留")]
+    Off,
+    #[value(help = "查看是否已启用")]
+    Status,
 }
 
 fn main() -> ExitCode {
@@ -135,6 +151,18 @@ fn run(command: Command) -> Result<()> {
             print("已恢复记录\n")
         }
         Command::Status => print(&render::status(&status()?, &TimeZone::system())),
+        Command::Autostart { action } => match action {
+            Autostart::On => {
+                autostart::on()?;
+                print("已启用自动启动，服务已启动\n")
+            }
+            Autostart::Off => {
+                autostart::off()?;
+                print("已停用自动启动\n")
+            }
+            Autostart::Status if autostart::status()? => print("自动启动：已启用\n"),
+            Autostart::Status => print("自动启动：未启用\n"),
+        },
         #[cfg(feature = "test-util")]
         Command::Daemon {
             fake_clipboard: true,

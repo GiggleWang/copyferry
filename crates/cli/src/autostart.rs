@@ -1,0 +1,353 @@
+//! Starts the service at login: a systemd user unit or a launchd agent.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use copyferry_core::protocol::Request;
+use copyferry_core::{Error, Result, data_dir, ipc};
+
+#[cfg(target_os = "linux")]
+const FILE: &str = ".config/systemd/user/copyferry.service";
+#[cfg(target_os = "linux")]
+const TOOL: &[&str] = &["systemctl", "--user"];
+#[cfg(target_os = "linux")]
+const UNIT: &str = "copyferry.service";
+
+#[cfg(target_os = "macos")]
+const FILE: &str = "Library/LaunchAgents/io.github.gigglewang.copyferry.plist";
+#[cfg(target_os = "macos")]
+const TOOL: &[&str] = &["launchctl"];
+#[cfg(target_os = "macos")]
+const LABEL: &str = "io.github.gigglewang.copyferry";
+
+/// Starts the service now and at every login.
+pub fn on() -> Result<()> {
+    if std::env::var_os("COPYFERRY_DIR").is_some() {
+        return Err(Error::Remote(
+            "设置了 COPYFERRY_DIR 时不能启用自动启动，请先取消这个环境变量".into(),
+        ));
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    check_location(&exe, &std::env::temp_dir().canonicalize()?)?;
+    let dir = data_dir()?;
+    let file = file()?;
+    if !is_on(&file) && ipc::call(&dir, &Request::Status).is_ok() {
+        return Err(Error::Remote(
+            "copyferry 正在手动运行，请先停止它（在运行它的终端按 Ctrl+C），再启用自动启动".into(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let content = unit(&exe);
+    #[cfg(target_os = "macos")]
+    let content = agent(&exe, &dir);
+    turn_on(&file, &content, &tool)
+}
+
+/// Stops the service and no longer starts it at login. The history stays.
+pub fn off() -> Result<()> {
+    turn_off(&file()?, &tool)
+}
+
+pub fn status() -> Result<bool> {
+    Ok(is_on(&file()?))
+}
+
+fn file() -> Result<PathBuf> {
+    let home = std::env::home_dir().filter(|h| h.is_absolute());
+    home.map(|h| h.join(FILE))
+        .ok_or_else(|| Error::Config("找不到用户主目录".into()))
+}
+
+fn tool(args: &[&str]) -> Result<()> {
+    let out = Command::new(TOOL[0]).args(&TOOL[1..]).args(args).output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    Err(Error::Remote(format!(
+        "{} {} 失败：{}",
+        TOOL.join(" "),
+        args.join(" "),
+        why.trim()
+    )))
+}
+
+/// The login service must not depend on a file that a cleanup removes.
+fn check_location(exe: &Path, temp: &Path) -> Result<()> {
+    let parts: Vec<_> = exe.iter().collect();
+    let built = parts
+        .iter()
+        .position(|p| *p == "target")
+        .is_some_and(|i| parts[i..].iter().any(|p| *p == "debug" || *p == "release"));
+    let temporary = [temp, Path::new("/tmp"), Path::new("/private/tmp")]
+        .iter()
+        .any(|t| exe.starts_with(t));
+    if built || temporary {
+        return Err(Error::Remote(format!(
+            "{} 位于临时或编译目录，请先安装 copyferry 再启用自动启动",
+            exe.display()
+        )));
+    }
+    Ok(())
+}
+
+type Tool<'a> = &'a dyn Fn(&[&str]) -> Result<()>;
+
+fn is_on(file: &Path) -> bool {
+    file.exists()
+}
+
+fn turn_on(file: &Path, content: &str, tool: Tool) -> Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, content)?;
+    start(file, tool).inspect_err(|_| {
+        let _ = turn_off(file, tool);
+    })
+}
+
+fn turn_off(file: &Path, tool: Tool) -> Result<()> {
+    if !is_on(file) {
+        return Ok(());
+    }
+    // It may be stopped or unknown already. Without the file it stays off.
+    let _ = stop(tool);
+    std::fs::remove_file(file)?;
+    #[cfg(target_os = "linux")]
+    let _ = tool(&["daemon-reload"]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn start(_file: &Path, tool: Tool) -> Result<()> {
+    tool(&["daemon-reload"])?;
+    tool(&["enable", UNIT])?;
+    // Also replaces a service that still runs an older program.
+    tool(&["restart", UNIT])
+}
+
+#[cfg(target_os = "linux")]
+fn stop(tool: Tool) -> Result<()> {
+    tool(&["disable", "--now", UNIT])
+}
+
+#[cfg(target_os = "macos")]
+fn start(file: &Path, tool: Tool) -> Result<()> {
+    let _ = stop(tool);
+    // It may have been switched off in System Settings.
+    let _ = tool(&["enable", &format!("{}/{LABEL}", domain())]);
+    let file = file.to_string_lossy();
+    let mut result = Ok(());
+    for _ in 0..5 {
+        result = tool(&["bootstrap", &domain(), &file]);
+        if result.is_ok() {
+            break;
+        }
+        // The previous service may still be shutting down.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn stop(tool: Tool) -> Result<()> {
+    tool(&["bootout", &format!("{}/{LABEL}", domain())])
+}
+
+/// The graphical session of the current user.
+#[cfg(target_os = "macos")]
+fn domain() -> String {
+    format!("gui/{}", rustix::process::getuid().as_raw())
+}
+
+#[cfg(target_os = "linux")]
+fn unit(exe: &Path) -> String {
+    let exe = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!(
+        "[Unit]
+Description=copyferry 剪贴板历史
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=\"{exe}\" daemon
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target
+"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn agent(exe: &Path, dir: &Path) -> String {
+    let xml = |p: &Path| {
+        p.to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let (exe, log) = (xml(exe), xml(&dir.join("copyferry.log")));
+    // Umask 63 is octal 077.
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array><string>{exe}</string><string>daemon</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+    <key>StandardErrorPath</key><string>{log}</string>
+    <key>Umask</key><integer>63</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[cfg(target_os = "macos")]
+    const ODD: &str = "a b%n&<c>\"d'$HOME\\e";
+    /// systemd refuses quotes and backslashes in a program path, even escaped.
+    #[cfg(target_os = "linux")]
+    const ODD: &str = "a b%n&<c>d$HOME";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_survives_odd_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join(ODD);
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let verify = |exe: &Path| {
+            let file = d.path().join("copyferry.service");
+            std::fs::write(&file, unit(exe)).unwrap();
+            let out = std::process::Command::new("systemd-analyze")
+                .args(["--user", "verify"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success() && !text.contains("copyferry"), text)
+        };
+        let (ok, text) = verify(&exe);
+        assert!(ok, "{text}");
+        // It does check the parsed path: a missing program is reported.
+        assert!(!verify(&d.path().join("missing")).0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agent_survives_odd_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = Path::new("/Applications").join(ODD);
+        let file = d.path().join("agent.plist");
+        std::fs::write(&file, agent(&exe, &d.path().join(ODD))).unwrap();
+        let plutil = |args: &[&str]| {
+            let out = std::process::Command::new("plutil")
+                .args(args)
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        plutil(&["-lint"]);
+        let get = |key| plutil(&["-extract", key, "raw", "-o", "-"]);
+        assert_eq!(get("ProgramArguments.0").trim_end(), exe.to_str().unwrap());
+        assert_eq!(get("ProgramArguments.1").trim_end(), "daemon");
+        assert_eq!(get("RunAtLoad").trim_end(), "true");
+        assert_eq!(get("KeepAlive.SuccessfulExit").trim_end(), "false");
+        assert_eq!(get("LimitLoadToSessionType").trim_end(), "Aqua");
+        assert!(
+            get("StandardErrorPath")
+                .trim_end()
+                .ends_with("copyferry.log")
+        );
+    }
+
+    /// Records what would be run instead of touching the real system.
+    fn recorder(calls: &RefCell<Vec<String>>, works: bool) -> impl Fn(&[&str]) -> Result<()> {
+        move |args| {
+            calls.borrow_mut().push(args.join(" "));
+            if works {
+                Ok(())
+            } else {
+                Err(Error::Remote("no".into()))
+            }
+        }
+    }
+
+    #[test]
+    fn on_status_and_off() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let run = recorder(&calls, true);
+        let file = d.path().join("new/dir/copyferry");
+        assert!(!is_on(&file));
+        turn_on(&file, "content", &run).unwrap();
+        assert!(is_on(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+        let start = if cfg!(target_os = "macos") {
+            "bootstrap"
+        } else {
+            "restart"
+        };
+        assert!(calls.borrow().last().unwrap().contains(start), "{calls:?}");
+        turn_off(&file, &run).unwrap();
+        assert!(!is_on(&file));
+        let stop = if cfg!(target_os = "macos") {
+            "bootout"
+        } else {
+            "disable --now"
+        };
+        assert!(calls.borrow().iter().any(|c| c.contains(stop)), "{calls:?}");
+    }
+
+    #[test]
+    fn off_without_on_succeeds() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        turn_off(&d.path().join("x"), &recorder(&calls, false)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_start_leaves_nothing_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let file = d.path().join("x");
+        assert!(turn_on(&file, "content", &recorder(&calls, false)).is_err());
+        assert!(!is_on(&file));
+    }
+
+    #[test]
+    fn only_installed_programs_are_accepted() {
+        let temp = Path::new("/private/var/folders/T");
+        for bad in [
+            "/home/u/code/copyferry/target/debug/copyferry",
+            "/home/u/code/copyferry/target/x86_64-unknown-linux-gnu/release/copyferry",
+            "/private/var/folders/T/x/copyferry",
+            "/tmp/copyferry",
+        ] {
+            assert!(check_location(Path::new(bad), temp).is_err(), "{bad}");
+        }
+        for good in ["/home/u/.local/bin/copyferry", "/opt/target/copyferry"] {
+            assert!(check_location(Path::new(good), temp).is_ok(), "{good}");
+        }
+    }
+}
