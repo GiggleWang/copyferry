@@ -1,9 +1,11 @@
 //! Clipboard history shared by the copyferry service and its clients.
 
 pub mod content;
+mod fsutil;
+pub mod history;
 
 use std::ffi::OsString;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
@@ -40,10 +42,7 @@ fn data_dir_from(custom: Option<OsString>) -> Result<PathBuf> {
             })
         }
     };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    fsutil::private_dir(&dir)?;
     // Never chmod a directory we did not create: it may be shared on purpose.
     if std::fs::metadata(&dir)?.permissions().mode() & 0o077 != 0 {
         return Err(Error::Config(format!(
