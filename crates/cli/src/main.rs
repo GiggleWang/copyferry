@@ -1,1 +1,245 @@
-fn main() {}
+//! `copyferry`: the command line client and the background service.
+
+mod daemon;
+mod render;
+
+use std::io::{self, IsTerminal, Write};
+use std::process::ExitCode;
+
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use clap::{Parser, Subcommand, ValueEnum};
+use copyferry_core::protocol::{Reply, Request, Status};
+use copyferry_core::{Error, Result, data_dir, ipc};
+use jiff::tz::TimeZone;
+
+#[derive(Parser)]
+#[command(name = "copyferry", version, about = "剪贴板历史")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(about = "列出最近复制的内容，置顶的在最前")]
+    List {
+        #[command(flatten)]
+        view: View,
+    },
+    #[command(about = "搜索文字")]
+    Search {
+        #[arg(value_name = "文字")]
+        query: String,
+        #[command(flatten)]
+        view: View,
+    },
+    #[command(about = "把一条历史重新复制到剪贴板")]
+    Copy(Id),
+    #[command(about = "输出完整内容，图片需要重定向到文件")]
+    Show(Id),
+    #[command(about = "置顶，不会被自动清理")]
+    Pin(Id),
+    #[command(about = "取消置顶")]
+    Unpin(Id),
+    #[command(about = "删除一条历史")]
+    Delete(Id),
+    #[command(about = "清空历史，保留置顶的内容")]
+    Clear {
+        #[arg(long, help = "连同置顶的内容一起清空")]
+        all: bool,
+        #[arg(long, help = "不再询问")]
+        yes: bool,
+    },
+    #[command(about = "暂停记录，不写时长则直到执行 resume")]
+    Pause {
+        #[arg(value_enum, value_name = "时长")]
+        length: Option<PauseLength>,
+    },
+    #[command(about = "恢复记录")]
+    Resume,
+    #[command(about = "查看运行状态")]
+    Status,
+    #[command(about = "在前台运行后台服务")]
+    Daemon {
+        #[cfg(feature = "test-util")]
+        #[arg(long, hide = true)]
+        fake_clipboard: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct View {
+    #[arg(
+        short = 'n',
+        value_name = "条数",
+        default_value_t = 20,
+        help = "最多显示几条"
+    )]
+    limit: usize,
+    #[arg(long, help = "输出 JSON")]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct Id {
+    #[arg(value_name = "编号")]
+    id: i64,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PauseLength {
+    #[value(name = "15m", help = "15 分钟")]
+    Quarter,
+    #[value(name = "1h", help = "1 小时")]
+    Hour,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader, such as `head`, has seen enough.
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(command: Command) -> Result<()> {
+    match command {
+        Command::List { view } => list(Request::List { limit: view.limit }, view.json),
+        Command::Search { query, view } => {
+            let limit = view.limit;
+            list(Request::Search { query, limit }, view.json)
+        }
+        Command::Copy(Id { id }) => {
+            ask(&Request::Copy { id })?;
+            print("已复制\n")
+        }
+        Command::Show(Id { id }) => show(id),
+        Command::Pin(Id { id }) => ask(&Request::Pin { id, on: true }).map(drop),
+        Command::Unpin(Id { id }) => ask(&Request::Pin { id, on: false }).map(drop),
+        Command::Delete(Id { id }) => ask(&Request::Delete { id }).map(drop),
+        Command::Clear { all, yes } => clear(all, yes),
+        Command::Pause { length } => {
+            let minutes = length.map(|l| match l {
+                PauseLength::Quarter => 15,
+                PauseLength::Hour => 60,
+            });
+            ask(&Request::Pause { minutes })?;
+            print("已暂停记录\n")
+        }
+        Command::Resume => {
+            ask(&Request::Resume)?;
+            print("已恢复记录\n")
+        }
+        Command::Status => print(&render::status(&status()?, &TimeZone::system())),
+        #[cfg(feature = "test-util")]
+        Command::Daemon {
+            fake_clipboard: true,
+        } => daemon::run(|events| {
+            use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
+            let _ = events.send(ClipEvent::Available);
+            Box::new(FakeClipboard::default())
+        }),
+        Command::Daemon { .. } => daemon::run(system_clipboard::start),
+    }
+}
+
+#[cfg(target_os = "linux")]
+use copyferry_core::clipboard::x11 as system_clipboard;
+
+#[cfg(target_os = "macos")]
+use copyferry_core::clipboard::mac as system_clipboard;
+
+/// Sends a request and turns an error reply into an error.
+fn ask(r: &Request) -> Result<Reply> {
+    match ipc::call(&data_dir()?, r)? {
+        Reply::Error(why) => Err(Error::Remote(why)),
+        reply => Ok(reply),
+    }
+}
+
+fn unexpected<T>() -> Result<T> {
+    Err(Error::Remote(
+        "copyferry 的回复无法识别，请重启 copyferry daemon".into(),
+    ))
+}
+
+fn status() -> Result<Status> {
+    match ask(&Request::Status)? {
+        Reply::Status(s) => Ok(s),
+        _ => unexpected(),
+    }
+}
+
+fn list(r: Request, json: bool) -> Result<()> {
+    let Reply::Entries(entries) = ask(&r)? else {
+        return unexpected();
+    };
+    if json {
+        let mut text = serde_json::to_string(&entries).map_err(io::Error::from)?;
+        text.push('\n');
+        return print(&text);
+    }
+    if entries.is_empty() {
+        eprintln!("没有记录");
+    }
+    let stdout = io::stdout();
+    let width = stdout
+        .is_terminal()
+        .then(|| rustix::termios::tcgetwinsize(&stdout).ok())
+        .flatten()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns > 0);
+    print(&render::table(&entries, width, &TimeZone::system()))
+}
+
+fn show(id: i64) -> Result<()> {
+    match ask(&Request::Show { id })? {
+        Reply::Text(text) => print(&text),
+        Reply::Image { .. } if io::stdout().is_terminal() => Err(Error::Remote(format!(
+            "图片请重定向到文件，例如 copyferry show {id} > 图片.png"
+        ))),
+        Reply::Image { png_base64 } => match BASE64_STANDARD.decode(png_base64) {
+            Ok(png) => print_bytes(&png),
+            Err(_) => unexpected(),
+        },
+        _ => unexpected(),
+    }
+}
+
+fn clear(all: bool, yes: bool) -> Result<()> {
+    if !yes {
+        let stats = status()?.stats;
+        let (what, count) = if all {
+            ("全部历史，包括置顶的内容", stats.entries)
+        } else {
+            ("未置顶的历史", stats.entries - stats.pinned)
+        };
+        if !io::stdin().is_terminal() {
+            return Err(Error::Remote(format!("将删除{what}，确认请加 --yes")));
+        }
+        eprint!("将删除{what}，共 {count} 条。确定吗？[y/N] ");
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            return Err(Error::Remote("已取消".into()));
+        }
+    }
+    match ask(&Request::Clear { all })? {
+        Reply::Cleared(n) => print(&format!("已删除 {n} 条\n")),
+        _ => unexpected(),
+    }
+}
+
+fn print(text: &str) -> Result<()> {
+    print_bytes(text.as_bytes())
+}
+
+fn print_bytes(bytes: &[u8]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(bytes)?;
+    Ok(out.flush()?)
+}

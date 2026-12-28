@@ -3,12 +3,14 @@
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::sel;
 use objc2_app_kit::{NSPasteboard, NSPasteboardAccessBehavior, NSWorkspace};
-use objc2_foundation::{NSData, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSData, NSDate, NSDefaultRunLoopMode, NSObjectProtocol, NSRunLoop, NSString,
+};
 
 use super::{ClipEvent, Clipboard};
 use crate::content::{self, Content, Format, Skip};
@@ -123,6 +125,21 @@ fn watch(
             return;
         }
     }
+}
+
+/// Lets the system deliver updates for `wait`. Call it on the main thread:
+/// without this, `frontmostApplication` never changes.
+pub fn run_main_loop(wait: Duration) {
+    autoreleasepool(|_| {
+        let until = NSDate::dateWithTimeIntervalSinceNow(wait.as_secs_f64());
+        let start = Instant::now();
+        // SAFETY: the mode is a constant string.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        if !NSRunLoop::currentRunLoop().runMode_beforeDate(mode, &until) {
+            // Nothing to wait for yet, so it returned at once.
+            std::thread::sleep(wait.saturating_sub(start.elapsed()));
+        }
+    });
 }
 
 /// Newer systems let people forbid clipboard access per program.
