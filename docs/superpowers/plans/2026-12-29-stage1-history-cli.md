@@ -50,6 +50,7 @@ crates/core/src/ipc.rs              锁、socket 服务和客户端
 crates/core/examples/xfixes_probe.rs
 crates/cli/src/main.rs              参数和退出码
 crates/cli/src/render.rs            终端输出
+crates/cli/src/autostart.rs         登录后自动启动
 crates/cli/tests/cli.rs
 ```
 
@@ -467,12 +468,31 @@ fn list_neutralises_control_characters() {
 - [ ] **Step 2: 确认失败，然后实现**。`list` 每行格式为「编号　置顶标记　时间　来源　内容」，图片显示为「图片 600×300 · 1.2 MB」，时间为本地的 `12-29 14:05`，宽度按终端截断并考虑中文字符。`daemon` 启动后立即调用一次 `Engine::tick`，之后每小时一次。输出被 `head` 提前关闭时安静退出。错误输出到 stderr，退出码为 1，参数错误为 2。
 - [ ] **Step 3: 在两个系统上确认通过，提交**：`Add command line client and daemon`
 
-### Task 9: 两台实测和说明
+### Task 9: 登录后自动启动
+
+**Files:** Create `crates/cli/src/autostart.rs`；Modify `crates/cli/src/main.rs`、`crates/cli/tests/cli.rs`
+
+**Interfaces:**
+- Produces: 子命令 `autostart on | off | status`；`fn unit(exe: &Path) -> String`（Linux）、`fn agent(exe: &Path, dir: &Path) -> String`（Mac），返回要写入的文件内容。
+
+| | Linux | Mac |
+|---|---|---|
+| 文件 | `~/.config/systemd/user/copyferry.service` | `~/Library/LaunchAgents/io.github.gigglewang.copyferry.plist` |
+| 启动时机 | `WantedBy=graphical-session.target` | `RunAtLoad`，仅图形会话（`LimitLoadToSessionType = Aqua`） |
+| 异常退出 | `Restart=on-failure`，间隔 5 秒 | `KeepAlive = { SuccessfulExit = false }` |
+| 启用 | `systemctl --user daemon-reload`、`enable --now` | `launchctl bootstrap gui/<uid>` |
+| 停用 | `disable --now` 后删除文件 | `launchctl bootout` 后删除文件 |
+
+- [ ] **Step 1: 写失败的测试**：路径含空格、`%`、`&`、`<` 和引号时，生成的内容仍能正确解析（Linux 用 `systemd-analyze --user verify`，Mac 用 `plutil -lint`，并核对解析出的路径）；`off` 在未启用时也成功；`status` 区分已启用和未启用。测试只检查生成的内容和临时目录，不注册真实服务。
+- [ ] **Step 2: 确认失败，然后实现**。使用当前程序的真实路径。程序位于 `target/` 或临时目录时拒绝启用，并提示先安装。已有手动启动的服务时，提示先停止它。
+- [ ] **Step 3: 在两个系统上确认通过，提交**：`Add autostart command`
+
+### Task 10: 两台实测和说明
 
 **Files:** Modify `README.md`；Create `docs/measurements.md`
 
 - [ ] **Step 1: 编译发布版**：Mac 用 `cargo build --release`，Linux 用 `scripts/linux.sh build --release`。`[profile.release]` 设 `lto = true`、`codegen-units = 1`、`strip = true`。保留默认的 panic 展开方式，单个连接线程出错时服务继续运行。
-- [ ] **Step 2: 说明后再运行**。告诉用户服务启动后会开始记录真实剪贴板、数据存放位置和如何停止，得到同意后在两台启动 `copyferry daemon`。
+- [ ] **Step 2: 说明后再运行**。告诉用户服务启动后会开始记录真实剪贴板、数据存放位置和如何停止，得到同意后，把程序安装到 `~/.local/bin/copyferry`，在两台运行 `copyferry autostart on`，并确认重新登录后自动运行。
 - [ ] **Step 3: 请用户试用**：复制文字、中文、图片，从密码管理器复制，执行 `copy <编号>` 后粘贴，确认打字时窗口焦点不会被抢走。Maccy 和 homescale 的剪贴板同步可以照常开着。
 - [ ] **Step 4: 测量并写入 `docs/measurements.md`**：空闲 60 秒的 CPU，以及启动时和记录 50 条后的内存。Linux 目标为 20 MB 以内、CPU 0.5% 以内。Mac 的 60 MB 目标到第 3 阶段连同界面一起判断，本阶段只记录数据。
 - [ ] **Step 5: 更新 README**：编译、启动、命令、数据位置、历史不加密，以及如何删除全部数据。
