@@ -1,5 +1,10 @@
 //! What the engine needs from a system clipboard.
 
+#[cfg(target_os = "linux")]
+pub mod x11;
+#[cfg(target_os = "linux")]
+mod x11_env;
+
 use crate::Result;
 use crate::content::{Content, Skip};
 

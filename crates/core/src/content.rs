@@ -56,6 +56,15 @@ const MAX_PIXELS: u64 = 16_000_000;
 /// Enough for `MAX_PIXELS` at 16 bits per RGBA channel.
 const MAX_DECODE_ALLOC: u64 = 160 * 1024 * 1024;
 
+/// The most bytes worth reading in this format.
+pub fn limit(format: Format) -> usize {
+    match format {
+        Format::Text => MAX_TEXT,
+        Format::Png => MAX_PNG,
+        _ => MAX_OTHER_IMAGE,
+    }
+}
+
 /// Picks the format to read, or the reason to read nothing.
 pub fn choose(formats: &[Format]) -> Result<Format, Skip> {
     if formats.contains(&Format::Sensitive) {
@@ -137,15 +146,23 @@ impl Content {
         }
     }
 
+    /// The text, or the PNG file.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Content::Text(t) => t.as_bytes(),
+            Content::Image(i) => &i.png,
+        }
+    }
+
     /// Identifies equal content. The kind is part of it.
     pub fn digest(&self) -> [u8; 32] {
-        let (tag, bytes): (&[u8], &[u8]) = match self {
-            Content::Text(t) => (b"text\0", t.as_bytes()),
-            Content::Image(i) => (b"image\0", &i.png),
+        let tag: &[u8] = match self {
+            Content::Text(_) => b"text\0",
+            Content::Image(_) => b"image\0",
         };
         Sha256::new()
             .chain_update(tag)
-            .chain_update(bytes)
+            .chain_update(self.bytes())
             .finalize()
             .into()
     }
@@ -186,6 +203,20 @@ pub(crate) mod tests {
         .write_to(&mut out, format)
         .unwrap();
         out.into_inner()
+    }
+
+    /// Noise does not compress, so the PNG is about as large as the pixels.
+    pub(crate) fn noise(w: u32, h: u32) -> Content {
+        let mut x = 0x9e37_79b9_u32;
+        let pixels = RgbaImage::from_fn(w, h, |_, _| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            image::Rgba(x.to_le_bytes())
+        });
+        let mut png = Cursor::new(Vec::new());
+        pixels.write_to(&mut png, ImageFormat::Png).unwrap();
+        super::image(png.get_ref()).unwrap()
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
