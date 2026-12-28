@@ -1,5 +1,7 @@
 //! Clipboard history shared by the copyferry service and its clients.
 
+pub mod content;
+
 use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
