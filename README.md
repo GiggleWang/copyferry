@@ -62,7 +62,14 @@ copyferry autostart status
 retention_days = 7      # 保留天数
 max_entries = 500       # 最多条数
 max_image_mb = 500      # 图片总大小上限
-ignored_apps = ["com.apple.Passwords"]   # 仅 Mac，会替换默认的忽略名单
+# 复制时忽略的应用，仅 Mac 有效。写了这一项就不再使用默认名单，所以请在下面这份默认名单上增减
+ignored_apps = [
+    "com.apple.Passwords",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+]
 ```
 
 置顶的内容不会过期，也不计入上限。

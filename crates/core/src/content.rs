@@ -95,8 +95,17 @@ pub fn text(bytes: Vec<u8>) -> Result<Content, Skip> {
         .map_err(|_| Skip::Invalid)
 }
 
+/// Decoders read untrusted data. A bug there must cost one copy, not the service.
+fn contain_panic<T>(decode: impl FnOnce() -> Result<T, Skip>) -> Result<T, Skip> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or(Err(Skip::Invalid))
+}
+
 /// Accepts PNG, TIFF, BMP and JPEG. A valid PNG keeps its original bytes.
 pub fn image(bytes: &[u8]) -> Result<Content, Skip> {
+    contain_panic(|| check_image(bytes))
+}
+
+fn check_image(bytes: &[u8]) -> Result<Content, Skip> {
     if bytes.is_empty() {
         return Err(Skip::Empty);
     }
@@ -301,5 +310,14 @@ pub(crate) mod tests {
     #[test]
     fn debug_never_shows_content() {
         assert!(!format!("{:?}", text(b"hunter2".to_vec())).contains("hunter2"));
+    }
+
+    #[test]
+    fn a_decoder_bug_only_skips_the_copy() {
+        assert_eq!(contain_panic(|| Ok(1)), Ok(1));
+        assert_eq!(
+            contain_panic(|| -> Result<(), Skip> { panic!("decoder bug") }),
+            Err(Skip::Invalid)
+        );
     }
 }

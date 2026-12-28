@@ -96,6 +96,21 @@ fn spawn(dir: &Path) -> Child {
     child
 }
 
+/// A terminal: what is written to the second file is shown on the first.
+fn terminal() -> (File, File) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let screen: OwnedFd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&screen).unwrap();
+    unlockpt(&screen).unwrap();
+    let name = ptsname(&screen, Vec::new()).unwrap();
+    let terminal = File::options()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    (screen.into(), terminal)
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -158,22 +173,36 @@ fn show_image_needs_redirection() {
     let out = d.run(&["show", &id]);
     assert!(out.status.success() && out.stdout == png());
 
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    let main: OwnedFd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-    grantpt(&main).unwrap();
-    unlockpt(&main).unwrap();
-    let name = ptsname(&main, Vec::new()).unwrap();
-    let terminal = File::options()
-        .read(true)
-        .write(true)
-        .open(name.to_str().unwrap())
-        .unwrap();
+    let (_screen, terminal) = terminal();
     let out = command(d.dir.path(), &["show", &id])
         .stdout(terminal)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("图片请重定向到文件"));
+}
+
+#[test]
+fn show_cannot_control_the_terminal() {
+    let d = Daemon::new(&[text("\u{1b}]0;owned\u{7}\u{1b}[31mhi\r\n\tyou\u{9b}2J END")]);
+    let id = d.entries()[0].id.to_string();
+    let (mut screen, terminal) = terminal();
+    // macOS drops unread output once nobody has the terminal open.
+    let _open = terminal.try_clone().unwrap();
+    let status = command(d.dir.path(), &["show", &id])
+        .stdout(terminal)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut shown = Vec::new();
+    let mut byte = [0];
+    while !shown.ends_with(b"END") && screen.read(&mut byte).unwrap() == 1 {
+        shown.push(byte[0]);
+    }
+    let shown = String::from_utf8(shown).unwrap();
+    let bad = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    assert!(!shown.chars().any(bad), "{shown:?}");
+    assert!(shown.contains("hi\r\n"), "{shown:?}");
 }
 
 #[test]

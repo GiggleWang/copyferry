@@ -169,6 +169,8 @@ fn run(command: Command) -> Result<()> {
         } => daemon::run(|events| {
             use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
             let _ = events.send(ClipEvent::Available);
+            // A closed channel means that the clipboard thread died.
+            std::mem::forget(events);
             Box::new(FakeClipboard::default())
         }),
         Command::Daemon { .. } => daemon::run(system_clipboard::start),
@@ -226,6 +228,7 @@ fn list(r: Request, json: bool) -> Result<()> {
 
 fn show(id: i64) -> Result<()> {
     match ask(&Request::Show { id })? {
+        Reply::Text(text) if io::stdout().is_terminal() => print(&render::screen(&text)),
         Reply::Text(text) => print(&text),
         Reply::Image { .. } if io::stdout().is_terminal() => Err(Error::Remote(format!(
             "图片请重定向到文件，例如 copyferry show {id} > 图片.png"

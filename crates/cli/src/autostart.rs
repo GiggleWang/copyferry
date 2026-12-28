@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use copyferry_core::protocol::Request;
 use copyferry_core::{Error, Result, data_dir, ipc};
@@ -31,16 +32,13 @@ pub fn on() -> Result<()> {
     check_location(&exe, &std::env::temp_dir().canonicalize()?)?;
     let dir = data_dir()?;
     let file = file()?;
-    if !is_on(&file) && ipc::call(&dir, &Request::Status).is_ok() {
-        return Err(Error::Remote(
-            "copyferry 正在手动运行，请先停止它（在运行它的终端按 Ctrl+C），再启用自动启动".into(),
-        ));
-    }
     #[cfg(target_os = "linux")]
     let content = unit(&exe);
     #[cfg(target_os = "macos")]
     let content = agent(&exe, &dir);
-    turn_on(&file, &content, &tool)
+    turn_on(&file, &content, &tool, &|| {
+        ipc::call(&dir, &Request::Status).is_ok()
+    })
 }
 
 /// Stops the service and no longer starts it at login. The history stays.
@@ -92,19 +90,72 @@ fn check_location(exe: &Path, temp: &Path) -> Result<()> {
 }
 
 type Tool<'a> = &'a dyn Fn(&[&str]) -> Result<()>;
+/// Whether a service answers, no matter who started it.
+type Running<'a> = &'a dyn Fn() -> bool;
 
 fn is_on(file: &Path) -> bool {
     file.exists()
 }
 
-fn turn_on(file: &Path, content: &str, tool: Tool) -> Result<()> {
+/// Writes the setup and starts the service. On failure the previous state is
+/// back in place.
+fn turn_on(file: &Path, content: &str, tool: Tool, running: Running) -> Result<()> {
+    let previous = std::fs::read(file).ok();
+    if previous.is_some() {
+        let _ = stop(tool);
+    }
+    // Ours is stopped, so whatever still answers was started by hand.
+    let result = if within(STOPPING, || !running()) {
+        write_and_start(file, content, tool, running)
+    } else {
+        Err(Error::Remote(
+            "copyferry 正在手动运行，请先停止它（在运行它的终端按 Ctrl+C），再启用自动启动".into(),
+        ))
+    };
+    if result.is_err() {
+        match previous {
+            Some(old) => {
+                std::fs::write(file, old)?;
+                let _ = start(file, tool);
+            }
+            None => turn_off(file, tool)?,
+        }
+    }
+    result
+}
+
+fn write_and_start(file: &Path, content: &str, tool: Tool, running: Running) -> Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(file, content)?;
-    start(file, tool).inspect_err(|_| {
-        let _ = turn_off(file, tool);
-    })
+    start(file, tool)?;
+    // The tools report success even when the program exits right away.
+    let up = within(STARTING, running) && {
+        std::thread::sleep(SETTLING);
+        running()
+    };
+    if up {
+        return Ok(());
+    }
+    Err(Error::Remote(
+        "服务没有正常启动，自动启动的设置未改变。请执行 copyferry daemon 查看原因".into(),
+    ))
+}
+
+const STOPPING: Duration = Duration::from_secs(3);
+const STARTING: Duration = Duration::from_secs(5);
+const SETTLING: Duration = Duration::from_millis(500);
+
+fn within(limit: Duration, condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
 }
 
 fn turn_off(file: &Path, tool: Tool) -> Result<()> {
@@ -145,7 +196,7 @@ fn start(file: &Path, tool: Tool) -> Result<()> {
             break;
         }
         // The previous service may still be shutting down.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
     }
     result
 }
@@ -171,7 +222,6 @@ fn unit(exe: &Path) -> String {
     format!(
         "[Unit]
 Description=copyferry 剪贴板历史
-PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
@@ -300,7 +350,7 @@ mod tests {
         let run = recorder(&calls, true);
         let file = d.path().join("new/dir/copyferry");
         assert!(!is_on(&file));
-        turn_on(&file, "content", &run).unwrap();
+        turn_on(&file, "content", &run, &service(&calls)).unwrap();
         assert!(is_on(&file));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
         let start = if cfg!(target_os = "macos") {
@@ -319,6 +369,62 @@ mod tests {
         assert!(calls.borrow().iter().any(|c| c.contains(stop)), "{calls:?}");
     }
 
+    /// A service that runs once its start command was the last one given.
+    fn service(calls: &RefCell<Vec<String>>) -> impl Fn() -> bool {
+        || {
+            let calls = calls.borrow();
+            let last = calls.iter().rfind(|c| !c.contains("daemon-reload"));
+            last.is_some_and(|c| c.contains("restart") || c.contains("bootstrap"))
+        }
+    }
+
+    #[test]
+    fn a_service_that_does_not_stay_up_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let file = d.path().join("x");
+        assert!(turn_on(&file, "content", &recorder(&calls, true), &|| false).is_err());
+        assert!(!is_on(&file));
+    }
+
+    #[test]
+    fn a_failed_upgrade_keeps_the_old_setup() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let file = d.path().join("x");
+        std::fs::write(&file, "old").unwrap();
+        assert!(turn_on(&file, "new", &recorder(&calls, true), &|| false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        let calls = calls.borrow();
+        let last = calls.last().unwrap();
+        assert!(
+            last.contains("restart") || last.contains("bootstrap"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_service_started_by_hand_must_be_stopped_first() {
+        for already_on in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let calls = RefCell::new(Vec::new());
+            let file = d.path().join("x");
+            if already_on {
+                std::fs::write(&file, "old").unwrap();
+            }
+            let e = turn_on(&file, "new", &recorder(&calls, true), &|| true).unwrap_err();
+            assert!(e.to_string().contains("手动运行"), "{e}");
+            assert_eq!(is_on(&file), already_on);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn logging_out_does_not_stop_the_service() {
+        let unit = unit(Path::new("/x"));
+        assert!(!unit.contains("PartOf") && unit.contains("WantedBy=graphical-session.target"));
+    }
+
     #[test]
     fn off_without_on_succeeds() {
         let d = tempfile::tempdir().unwrap();
@@ -331,7 +437,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let calls = RefCell::new(Vec::new());
         let file = d.path().join("x");
-        assert!(turn_on(&file, "content", &recorder(&calls, false)).is_err());
+        assert!(turn_on(&file, "content", &recorder(&calls, false), &|| false).is_err());
         assert!(!is_on(&file));
     }
 

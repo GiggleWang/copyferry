@@ -140,4 +140,12 @@ mod tests {
         let l = c.limits();
         assert!(l.max_age_ms > 0 && l.max_image_bytes == u64::MAX);
     }
+
+    #[test]
+    fn readme_sample_shows_the_defaults() {
+        let readme = include_str!("../../../README.md");
+        let sample = readme.split("```toml").nth(1).unwrap();
+        let sample = sample.split("```").next().unwrap();
+        assert_eq!(toml::from_str::<Config>(sample).unwrap(), Config::default());
+    }
 }

@@ -87,6 +87,17 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// Full text for a terminal: only line breaks and tabs keep their effect.
+pub fn screen(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .split_inclusive(['\n', '\t'])
+        .map(|part| match part.strip_suffix(['\n', '\t']) {
+            Some(line) => printable(line) + &part[line.len()..],
+            None => printable(part),
+        })
+        .collect()
+}
+
 /// Replaces control characters and drops marks that reorder text on screen.
 fn printable(s: &str) -> String {
     s.chars()
