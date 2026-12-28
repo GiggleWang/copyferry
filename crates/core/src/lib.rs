@@ -1,8 +1,12 @@
 //! Clipboard history shared by the copyferry service and its clients.
 
+pub mod clipboard;
+pub mod config;
 pub mod content;
+pub mod engine;
 mod fsutil;
 pub mod history;
+pub mod protocol;
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
