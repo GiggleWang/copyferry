@@ -6,6 +6,7 @@ pub mod content;
 pub mod engine;
 mod fsutil;
 pub mod history;
+pub mod ipc;
 pub mod protocol;
 
 use std::ffi::OsString;
@@ -60,6 +61,13 @@ fn data_dir_from(custom: Option<OsString>) -> Result<PathBuf> {
 /// The private directory that holds history, settings and the local socket.
 pub fn data_dir() -> Result<PathBuf> {
     data_dir_from(std::env::var_os("COPYFERRY_DIR"))
+}
+
+/// Unix milliseconds, the time unit used throughout.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[cfg(test)]
