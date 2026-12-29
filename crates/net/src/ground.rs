@@ -179,7 +179,9 @@ fn transport() -> QuicTransportConfig {
         .stream_receive_window(VarInt::from_u32(2 << 20))
         .send_window(4 << 20)
         .max_concurrent_uni_streams(VarInt::from_u32(4))
-        .max_concurrent_bidi_streams(VarInt::from_u32(1))
+        // One is in use, but the end of the last one takes a moment to arrive,
+        // which many small files would have to wait for.
+        .max_concurrent_bidi_streams(VarInt::from_u32(4))
         .build()
 }
 
