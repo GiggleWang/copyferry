@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use copyferry_core::protocol::{Reply, Request};
-use copyferry_core::service::{Service, StartClipboard};
+use copyferry_core::service::{Host, Service, StartClipboard};
 use copyferry_core::{Error, Result, data_dir};
 use serde::Deserialize;
 
@@ -59,7 +59,12 @@ pub unsafe extern "C" fn cf_start(
             None => data_dir()?,
         };
         let clipboard = clipboard(options, &dir)?;
-        *core = Some(Arc::new(Service::start(&dir, clipboard, announce)?));
+        *core = Some(Arc::new(Service::start(
+            &dir,
+            Host::App,
+            clipboard,
+            announce,
+        )?));
         Ok(Reply::Done)
     });
 }

@@ -210,6 +210,7 @@ mod tests {
             paused_until: None,
             stats: Stats::default(),
             notice: None,
+            host: Default::default(),
         };
         let out = status(&s, &TimeZone::UTC);
         assert!(out.contains("剪贴板：正常") && !out.contains("提示"));

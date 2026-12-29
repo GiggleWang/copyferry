@@ -32,6 +32,37 @@ fn private_dir() -> tempfile::TempDir {
     dir
 }
 
+/// The app embeds the service and has its own login item.
+#[test]
+fn the_app_manages_its_own_autostart() {
+    use copyferry_core::clipboard::FakeClipboard;
+    use copyferry_core::service::{Host, Service};
+    let dir = private_dir();
+    // The service counts as broken when nobody can send events any more.
+    let (keep, _kept) = std::sync::mpsc::channel();
+    let clipboard = Box::new(move |events| {
+        keep.send(events).unwrap();
+        Box::new(FakeClipboard::default()) as _
+    });
+    let service = Service::start(dir.path(), Host::App, clipboard, || {}).unwrap();
+    // A private home as well: this must never reach the real login service.
+    let autostart = |action| {
+        let mut c = command(dir.path(), &["autostart", action]);
+        c.env("HOME", dir.path()).output().unwrap()
+    };
+    for action in ["on", "off"] {
+        let out = autostart(action);
+        assert!(!out.status.success());
+        let why = String::from_utf8(out.stderr).unwrap();
+        assert!(why.contains("copyferry.app 的设置"), "{why}");
+    }
+    let out = String::from_utf8(autostart("status").stdout).unwrap();
+    assert!(out.contains("copyferry.app"), "{out}");
+    service.stop().unwrap();
+    let out = String::from_utf8(autostart("status").stdout).unwrap();
+    assert!(out.contains("未启用"), "{out}");
+}
+
 struct Daemon {
     dir: tempfile::TempDir,
     child: Child,

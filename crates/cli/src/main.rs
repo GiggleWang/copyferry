@@ -160,8 +160,11 @@ fn run(command: Command) -> Result<()> {
                 autostart::off()?;
                 print("已停用自动启动\n")
             }
-            Autostart::Status if autostart::status()? => print("自动启动：已启用\n"),
-            Autostart::Status => print("自动启动：未启用\n"),
+            Autostart::Status => print(match autostart::status()? {
+                autostart::State::On => "自动启动：已启用\n",
+                autostart::State::Off => "自动启动：未启用\n",
+                autostart::State::App => "自动启动：由 copyferry.app 管理，请在它的设置中查看\n",
+            }),
         },
         #[cfg(feature = "test-util")]
         Command::Daemon {

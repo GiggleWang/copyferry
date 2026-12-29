@@ -77,6 +77,17 @@ pub struct Status {
     pub paused_until: Option<i64>,
     pub stats: Stats,
     pub notice: Option<String>,
+    #[serde(default)]
+    pub host: Host,
+}
+
+/// The program that runs the service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Host {
+    #[default]
+    Daemon,
+    App,
 }
 
 #[cfg(test)]

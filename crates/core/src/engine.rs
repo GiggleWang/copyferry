@@ -9,7 +9,7 @@ use crate::clipboard::{ClipEvent, Clipboard};
 use crate::config::Config;
 use crate::content::{Content, Skip};
 use crate::history::{History, Limits};
-use crate::protocol::{Reply, Request, Status};
+use crate::protocol::{Host, Reply, Request, Status};
 
 const HOUR: i64 = 60 * 60 * 1000;
 /// A larger step between two looks at the clock is a jump, or a long sleep.
@@ -21,6 +21,8 @@ const STEADY: i64 = 10 * 60 * 1000;
 const OWN_WRITE_WINDOW: i64 = 2000;
 
 pub struct Engine {
+    /// Reported in the status.
+    pub host: Host,
     dir: PathBuf,
     device: String,
     clipboard: Box<dyn Clipboard>,
@@ -49,6 +51,7 @@ impl Engine {
         let mut history = History::open(dir)?;
         history.prune(&without_age(config.limits()), now)?;
         Ok(Self {
+            host: Host::default(),
             dir: dir.to_owned(),
             device,
             clipboard,
@@ -251,6 +254,7 @@ impl Engine {
             paused_until: self.config.paused_until.filter(|_| self.config.paused(now)),
             stats: self.history.stats()?,
             notice: (!notices.is_empty()).then(|| notices.join("；")),
+            host: self.host,
         })
     }
 }

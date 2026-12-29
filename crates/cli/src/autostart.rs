@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use copyferry_core::protocol::Request;
+use copyferry_core::protocol::{Host, Reply, Request};
 use copyferry_core::{Error, Result, data_dir, ipc};
 
 #[cfg(target_os = "linux")]
@@ -25,6 +25,7 @@ const LOG: &str = "copyferry.log";
 
 /// Starts the service now and at every login.
 pub fn on() -> Result<()> {
+    refuse_if_app()?;
     if std::env::var_os("COPYFERRY_DIR").is_some() {
         return Err(Error::Remote(
             "设置了 COPYFERRY_DIR 时不能启用自动启动，请先取消这个环境变量".into(),
@@ -47,11 +48,37 @@ pub fn on() -> Result<()> {
 
 /// Stops the service and no longer starts it at login. The history stays.
 pub fn off() -> Result<()> {
+    refuse_if_app()?;
     turn_off(&file()?, &tool)
 }
 
-pub fn status() -> Result<bool> {
-    Ok(is_on(&file()?))
+pub enum State {
+    On,
+    Off,
+    /// The Mac app is running. It has its own login item.
+    App,
+}
+
+pub fn status() -> Result<State> {
+    Ok(match is_on(&file()?) {
+        _ if app_is_running() => State::App,
+        true => State::On,
+        false => State::Off,
+    })
+}
+
+fn app_is_running() -> bool {
+    let status = data_dir().and_then(|dir| ipc::call(&dir, &Request::Status));
+    matches!(status, Ok(Reply::Status(s)) if s.host == Host::App)
+}
+
+fn refuse_if_app() -> Result<()> {
+    if app_is_running() {
+        return Err(Error::Remote(
+            "copyferry.app 正在运行，请在 copyferry.app 的设置中更改「登录时启动」".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn file() -> Result<PathBuf> {

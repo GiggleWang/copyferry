@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use copyferry_core::service::{Service, StartClipboard};
+use copyferry_core::service::{Host, Service, StartClipboard};
 use copyferry_core::{Result, data_dir};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -15,7 +15,7 @@ pub fn run(clipboard: StartClipboard) -> Result<()> {
     for signal in [SIGTERM, SIGINT] {
         signal_hook::flag::register(signal, stop.clone())?;
     }
-    let service = Service::start(&data_dir()?, clipboard, || {})?;
+    let service = Service::start(&data_dir()?, Host::Daemon, clipboard, || {})?;
     while !stop.load(Ordering::Relaxed) && service.is_running() {
         wait(Duration::from_millis(500));
     }

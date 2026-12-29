@@ -246,4 +246,64 @@ struct WithCore {
             #expect(m.problem == nil)
         }
     }
+
+    // The menu
+
+    @Test func theOverviewFollowsTheCore() async throws {
+        try await with(["1", "2", "3", "4", "5", Self.png(600, 300), "7"]) { core in
+            let overview = Overview(core: core)
+            var updates = 0
+            overview.follow { updates += 1 }
+            await eventually("the first state") { overview.state.status != nil }
+            #expect(overview.state.recent.map(\.preview) == ["7", "", "5", "4", "3"])
+            let image = overview.state.recent[1].id
+            #expect(overview.state.thumbnails.keys.sorted() == [image])
+
+            // Pinned entries are first in the history, but not the most recent.
+            guard case .entries(let all) = try await core.send(.list(limit: 9)) else { return }
+            for entry in all.suffix(5) {
+                try await core.send(.pin(entry.id, on: true))
+            }
+            try core.fakeCopy("8")
+            await eventually("the new entry") { overview.state.recent.first?.preview == "8" }
+            #expect(overview.state.recent.map(\.preview) == ["8", "7", "", "5", "4"])
+            #expect(updates >= 2)
+            try await core.send(.pause(minutes: nil))
+            await eventually("the pause") { overview.state.mood() == .paused }
+        }
+    }
+
+    @Test func theOverviewExplainsAMissingCore() async throws {
+        let overview = Overview(core: .shared)
+        await overview.refresh()
+        #expect(overview.state.problem != nil && overview.state.mood() == .broken)
+    }
+
+    // The settings
+
+    @Test func settingsAreAppliedAtOnce() async throws {
+        try await with(["a", "b", "c"]) { core in
+            let m = SettingsModel(core: core)
+            await m.load()
+            var new = try #require(m.settings)
+            #expect(m.problem == nil && !m.deletesEntries(new))
+            new.retentionDays = 30
+            #expect(!m.deletesEntries(new), "keeping more is harmless")
+            new.maxEntries = 2
+            #expect(m.deletesEntries(new))
+            await m.apply(new)
+            #expect(m.settings == new)
+            guard case .entries(let left) = try await core.send(.list(limit: 9)) else { return }
+            #expect(left.count == 2)
+            new.maxEntries = 0
+            await m.apply(new)
+            #expect(m.problem != nil && m.settings?.maxEntries == 2, "shows what is in effect")
+            #expect(await m.clear(all: false) == 2)
+        }
+    }
+
+    @Test func choicesIncludeTheCurrentValue() {
+        #expect(SettingsModel.choices([1, 7, 30], current: 7) == [1, 7, 30])
+        #expect(SettingsModel.choices([1, 7, 30], current: 9) == [1, 7, 9, 30])
+    }
 }

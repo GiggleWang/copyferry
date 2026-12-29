@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::clipboard::{ClipEvent, Clipboard};
 use crate::engine::Engine;
 use crate::ipc::{self, Server};
+pub use crate::protocol::Host;
 use crate::protocol::{Reply, Request};
 use crate::{Error, Result, now_ms};
 
@@ -55,13 +56,15 @@ impl Service {
     /// `on_change` is called on any thread after something visible changed.
     pub fn start(
         dir: &Path,
+        host: Host,
         clipboard: StartClipboard,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         // The lock comes first, so only one process ever opens the history.
         let server = Server::bind(dir)?;
         let (events, inbox) = channel();
-        let engine = Engine::new(dir, device_name(), clipboard(events), now_ms())?;
+        let mut engine = Engine::new(dir, device_name(), clipboard(events), now_ms())?;
+        engine.host = host;
         let shared = Arc::new(Shared {
             engine: Mutex::new(engine),
             on_change: Box::new(on_change),
@@ -179,6 +182,7 @@ mod tests {
         let count = changes.clone();
         let service = Service::start(
             dir,
+            Host::Daemon,
             Box::new(move |events| {
                 tx.send(events).unwrap();
                 Box::new(FakeClipboard::default())
@@ -228,6 +232,7 @@ mod tests {
         let dir = d.path().to_owned();
         let service = Service::start(
             d.path(),
+            Host::Daemon,
             Box::new(|events| {
                 std::mem::forget(events);
                 Box::new(FakeClipboard::default())
