@@ -9,7 +9,7 @@ use copyferry_core::link::{LinkSettings, LinkStatus};
 use copyferry_core::protocol::{Reply, Request, Status};
 use copyferry_core::{Error, Result};
 
-use crate::{Ask, link};
+use crate::{Ask, link, transfer};
 
 const COUNT: usize = 5;
 
@@ -28,6 +28,12 @@ pub enum Line {
     Entry(Entry),
     Separator,
     History,
+    SendFiles,
+    /// Files on their way. A click may cancel these.
+    Transfer {
+        ids: Vec<u64>,
+        text: String,
+    },
     /// Shared with the other computer, or not. Holds what a click asks for.
     Sync {
         on: bool,
@@ -129,6 +135,8 @@ impl State {
         if let Some(l) = self.link() {
             lines.extend(link::summary(l).map(Line::Note));
             lines.extend(l.trouble.clone().map(Line::Note));
+            let transfers = transfer::rows(&l.transfers).into_iter();
+            lines.extend(transfers.map(|(ids, text)| Line::Transfer { ids, text }));
         }
         if !lines.is_empty() {
             lines.push(Line::Separator);
@@ -139,6 +147,7 @@ impl State {
         lines.extend(self.recent.iter().cloned().map(Line::Entry));
         lines.extend([Line::Separator, Line::History]);
         if let Some(l) = self.link().filter(|l| l.peer.is_some()) {
+            lines.push(Line::SendFiles);
             lines.push(Line::Sync {
                 on: link::is_syncing(&l.settings),
                 change: link::switched(l.settings.clone()),
@@ -209,6 +218,18 @@ mod tests {
         };
         let (on, off) = change(&menu);
         assert!(on && !off.on);
+        assert!(menu.contains(&Line::SendFiles));
+        assert!(!state(status()).menu(0).contains(&Line::SendFiles));
+
+        let mut l = connected(Way::Tailscale);
+        let running = copyferry_core::link::TransferState::Running;
+        let transfer = crate::transfer::tests::transfer(3, "a.zip", false, running);
+        l.transfers.push(transfer);
+        let expected = Line::Transfer {
+            ids: vec![3],
+            text: "正在发送 a.zip · 43%".into(),
+        };
+        assert_eq!(with(l).menu(0)[1], expected);
 
         // One kind is enough to count as on.
         let mut l = connected(Way::Tailscale);

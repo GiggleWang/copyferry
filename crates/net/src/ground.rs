@@ -10,7 +10,7 @@ use iroh::endpoint::{Builder, Endpoint, PortmapperConfig, QuicTransportConfig, V
 use iroh::{RelayMode, RelayUrl, SecretKey, TransportAddr};
 
 use crate::interfaces::Local;
-use crate::{lock, wire};
+use crate::{files, lock, wire};
 
 /// Of the network card.
 pub const CARD_PORT: u16 = 47651;
@@ -145,7 +145,7 @@ async fn bind(
 ) -> Result<Endpoint, String> {
     let mut builder = builder(reach)?
         .secret_key(key.clone())
-        .alpns(vec![wire::ALPN.to_vec()])
+        .alpns(vec![wire::ALPN.to_vec(), files::ALPN.to_vec()])
         .transport_config(transport())
         .clear_ip_transports();
     for a in addresses {

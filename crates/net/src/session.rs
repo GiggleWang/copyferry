@@ -170,13 +170,17 @@ async fn why(conn: &Connection) -> Failure {
     }
 }
 
+/// Completes a connection from outside.
+pub async fn accept(incoming: Incoming) -> Option<Connection> {
+    timeout(INTRODUCTION, incoming).await.ok()?.ok()
+}
+
 /// Answers a connection from outside. `None` if it was a stranger, who gets no
 /// answer but the end of the connection.
 pub async fn receive(
-    incoming: Incoming,
+    conn: Connection,
     gate: Arc<Mutex<Gate>>,
 ) -> Option<(EndpointId, Result<Session, Failure>)> {
-    let conn = timeout(INTRODUCTION, incoming).await.ok()?.ok()?;
     let id = conn.remote_id();
     let refuse = || end(&conn, close::REFUSED, b"");
     if !lock(&gate).hears(id, Instant::now()) {

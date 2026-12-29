@@ -15,6 +15,7 @@ use copyferry_core::link::{LinkRequest, LinkSettings};
 use copyferry_core::protocol::{Reply, Request};
 use copyferry_core::{Error, Result, ipc, now_ms};
 use copyferry_view::overview::{Line, Mood, State};
+use copyferry_view::transfer::{self, Announcer};
 use copyferry_view::wording;
 use jiff::tz::TimeZone;
 use ksni::blocking::{Handle, TrayMethods};
@@ -75,6 +76,7 @@ fn follow(dir: &std::path::Path, events: &Receiver<Event>, icon: &Icon, quit: &A
     let mut state = State::read(&ask, &State::default());
     let mut shown: Option<Handle<Icon>> = None;
     let mut complained = false;
+    let mut announcer = Announcer::default();
     loop {
         if shown.as_ref().is_none_or(Handle::is_stopped) {
             let icon = Icon {
@@ -133,6 +135,14 @@ fn follow(dir: &std::path::Path, events: &Receiver<Event>, icon: &Icon, quit: &A
             }
         }
         state = State::read(&ask, &state);
+        let link = state.status.as_ref().and_then(|s| s.link.as_deref());
+        if let Some(link) = link {
+            let peer = link.peer.as_ref().map_or("", |p| &p.name);
+            for news in announcer.news(&link.transfers, peer) {
+                let icon = if news.failed { WARNING } else { "emblem-ok" };
+                notify(icon, &news.title, &news.text);
+            }
+        }
         if let Some(shown) = &shown {
             shown.update(|icon| icon.state = state.clone());
         }
@@ -188,15 +198,21 @@ fn first_that_works(ways: Vec<Command>) -> std::result::Result<(), String> {
     Err(why)
 }
 
+const WARNING: &str = "dialog-warning";
+
 /// Shows a notification, because the menu is gone by now.
 fn tell(title: &str, text: &str) {
-    let shown = Command::new("notify-send")
-        .args(["--app-name=copyferry", "--icon=dialog-warning", "--"])
-        .args([title, text])
-        .status();
-    if !shown.is_ok_and(|s| s.success()) {
+    if !notify(WARNING, title, text) {
         eprintln!("{title}：{text}");
     }
+}
+
+fn notify(icon: &str, title: &str, text: &str) -> bool {
+    let shown = Command::new("notify-send")
+        .args(["--app-name=copyferry", "--icon", icon, "--"])
+        .args([title, text])
+        .status();
+    shown.is_ok_and(|s| s.success())
 }
 
 struct Icon {
@@ -268,9 +284,17 @@ fn slots(lines: Vec<Line>) -> Vec<(Line, bool)> {
         on: false,
         change: LinkSettings::default(),
     };
-    let mut places: Vec<Line> = std::iter::repeat_with(note).take(6).collect();
+    let transfer = Line::Transfer {
+        ids: vec![],
+        text: String::new(),
+    };
+    let mut places: Vec<Line> = std::iter::repeat_with(&note).take(6).collect();
+    places.extend(std::iter::repeat_n(transfer, transfer::ROWS));
+    // That there are no entries.
+    places.push(note());
     places.extend(std::iter::repeat_n(entry, 5));
-    places.extend([Line::Separator, Line::History, sync, Line::Pause]);
+    places.extend([Line::Separator, Line::History, Line::SendFiles]);
+    places.extend([sync, Line::Pause]);
     places.extend([Line::Resume { until: None }, Line::Separator]);
     places.extend([Line::Settings, Line::Quit]);
 
@@ -325,6 +349,17 @@ impl Icon {
                 window: "history",
                 token,
             })
+            .into(),
+            Line::SendFiles => action("发送文件…", |token| Event::Open {
+                window: "send",
+                token,
+            })
+            .into(),
+            Line::Transfer { ids, text } => Submenu {
+                label: label(&text),
+                submenu: vec![ask("取消", Request::Link(LinkRequest::Cancel { ids }))],
+                ..Default::default()
+            }
             .into(),
             Line::Sync { on, change } => CheckmarkItem {
                 label: "同步剪贴板".into(),
@@ -428,6 +463,10 @@ mod tests {
             on: true,
             change: LinkSettings::default(),
         };
+        let transfer = Line::Transfer {
+            ids: vec![1],
+            text: "x".into(),
+        };
         let kinds = |all: &[(Line, bool)]| {
             let kind = |(l, _): &(Line, bool)| std::mem::discriminant(l);
             all.iter().map(kind).collect::<Vec<_>>()
@@ -441,8 +480,20 @@ mod tests {
                 note("empty"),
                 Line::Separator,
                 Line::History,
-                sync,
+                sync.clone(),
                 Line::Resume { until: Some(1) },
+            ],
+            vec![
+                note("a"),
+                transfer.clone(),
+                transfer,
+                Line::Separator,
+                note("empty"),
+                Line::Separator,
+                Line::History,
+                Line::SendFiles,
+                sync,
+                Line::Pause,
             ],
             vec![
                 note("a"),
@@ -580,6 +631,27 @@ mod tests {
             }
         ));
         assert!(matches!(click(8), Event::Quit));
+    }
+
+    #[test]
+    fn a_transfer_can_be_cancelled() {
+        let (mut icon, events) = icon();
+        let item = icon.item(Line::Transfer {
+            ids: vec![3, 4],
+            text: "正在发送 a_b · 1%".into(),
+        });
+        let MenuItem::Submenu(menu) = item else {
+            panic!("not a submenu");
+        };
+        assert_eq!(displayed(&menu.label), "正在发送 a_b · 1%");
+        let [MenuItem::Standard(cancel)] = &menu.submenu[..] else {
+            panic!("not one item");
+        };
+        (cancel.activate)(&mut icon, None);
+        let Event::Ask(Request::Link(asked)) = events.try_recv().unwrap() else {
+            panic!("not a request");
+        };
+        assert!(asked == LinkRequest::Cancel { ids: vec![3, 4] });
     }
 
     #[test]

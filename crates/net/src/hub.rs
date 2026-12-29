@@ -24,10 +24,11 @@ use tokio::time::{sleep_until, timeout};
 use crate::choose::{Candidate, Chooser};
 use crate::clips::{self, Copy, Desk};
 use crate::code::{Code, Secret};
+use crate::files::{self, Files, Road, Roads};
 use crate::ground::{self, Ground, Reach, Surroundings, label};
 use crate::session::{self, Beat, Failure, Gate, Offer, Pulse, Session, end};
 use crate::wire::{self, About, Message, close};
-use crate::{Options, lock};
+use crate::{Options, lock, store};
 
 /// Connections from outside that have not introduced themselves yet.
 const MAX_NEWCOMERS: usize = 8;
@@ -144,6 +145,7 @@ pub struct Hub {
     pace: Pace,
     status: Arc<Mutex<LinkStatus>>,
     desk: Arc<Desk>,
+    files: Arc<Files>,
     gate: Arc<Mutex<Gate>>,
     accepts: Arc<Mutex<(bool, bool)>>,
     newcomers: Arc<Semaphore>,
@@ -183,6 +185,7 @@ pub fn nobody() -> About {
         relay: None,
         text: true,
         images: true,
+        files: true,
     }
 }
 
@@ -205,6 +208,7 @@ impl Hub {
         options: Options,
         status: Arc<Mutex<LinkStatus>>,
         desk: Arc<Desk>,
+        files: Arc<Files>,
     ) -> Self {
         let peer = inlet.peer().filter(|p| id_of(p).is_some());
         let settings = inlet.settings();
@@ -228,6 +232,7 @@ impl Hub {
             pace: options.pace,
             status,
             desk,
+            files,
             gate: Arc::new(Mutex::new(gate)),
             accepts: Arc::new(Mutex::new(accepts)),
             newcomers: Arc::new(Semaphore::new(MAX_NEWCOMERS)),
@@ -255,6 +260,8 @@ impl Hub {
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let (events, mut inbox) = mpsc::channel(64);
         self.events = events;
+        tokio::spawn(self.files.clone().send());
+        tokio::spawn(self.files.clone().tell(self.inlet.clone()));
         let monitor = netwatch::netmon::Monitor::new().await.ok();
         let mut network = monitor.as_ref().map(|m| m.interface_state());
         self.look_around().await;
@@ -402,6 +409,7 @@ impl Hub {
 
     fn man(&self, ground: Ground, endpoint: Endpoint, reach: Reach) -> Post {
         let (events, gate) = (self.events.clone(), self.gate.clone());
+        let files = self.files.clone();
         let (newcomers, at, door) = (self.newcomers.clone(), ground.clone(), endpoint.clone());
         let accept = tokio::spawn(async move {
             while let Some(incoming) = door.accept().await {
@@ -410,8 +418,22 @@ impl Hub {
                     continue;
                 };
                 let (events, gate, at) = (events.clone(), gate.clone(), at.clone());
+                let files = files.clone();
                 tokio::spawn(async move {
-                    let result = session::receive(incoming, gate).await;
+                    let Some(conn) = session::accept(incoming).await else {
+                        return;
+                    };
+                    if conn.alpn() == files::ALPN {
+                        drop(place);
+                        let peer = lock(&gate).peer;
+                        if peer == Some(conn.remote_id()) {
+                            files.receive(conn).await;
+                        } else {
+                            end(&conn, close::REFUSED, b"");
+                        }
+                        return;
+                    }
+                    let result = session::receive(conn, gate).await;
                     drop(place);
                     if let Some((id, result)) = result {
                         let result = result.map(Box::new);
@@ -853,6 +875,7 @@ impl Hub {
                 self.drop_session(id, close::UNPAIRED);
             }
             self.give_up_copy();
+            self.files.part();
             self.theirs = None;
         }
         lock(&self.gate).peer = peer.as_ref().and_then(id_of);
@@ -879,6 +902,11 @@ impl Hub {
                     Ok(()) => Reply::Done,
                     Err(e) => Reply::Error(format!("未能取消配对：{e}")),
                 }
+            }
+            LinkRequest::Send { paths } => return self.send_files(paths, reply),
+            LinkRequest::Cancel { ids } => {
+                self.files.board.cancel(&ids);
+                Reply::Done
             }
             LinkRequest::Configure(settings) => {
                 self.settings = settings;
@@ -943,6 +971,62 @@ impl Hub {
             refused: false,
         });
         Ok(())
+    }
+
+    // Files
+
+    fn send_files(&self, paths: Vec<String>, reply: Sender<Reply>) {
+        let why = match &self.peer {
+            None => Some("还没有与另一台电脑配对".into()),
+            Some(p) if self.active.is_none() => Some(format!("未连接到 {}，请稍后再试", p.name)),
+            Some(p) if self.theirs.as_ref().is_some_and(|t| !t.files) => {
+                Some(format!("{} 上的 copyferry 需要更新才能接收文件", p.name))
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = why {
+            let _ = reply.send(Reply::Error(why));
+            return;
+        }
+        let files = self.files.clone();
+        // Disks can be slow, and a person may have to allow access.
+        tokio::spawn(async move {
+            let found = tokio::task::spawn_blocking(move || store::check(paths)).await;
+            let found = found.unwrap_or_else(|_| Err("copyferry 内部出错".into()));
+            match found.and_then(|found| files.board.queue(found)) {
+                Ok(ids) => {
+                    // Nobody waits any more, so it counts as failed there.
+                    if reply.send(Reply::Sending(ids.clone())).is_err() {
+                        files.board.cancel(&ids);
+                    }
+                }
+                Err(why) => {
+                    let _ = reply.send(Reply::Error(why));
+                }
+            }
+        });
+    }
+
+    /// Lets files take the line in use.
+    fn show_roads(&self) {
+        let active = self.live.iter().find(|l| Some(l.id) == self.active);
+        let post = active.and_then(|l| self.posts.iter().find(|p| p.ground == l.ground));
+        let best = post.and_then(|post| {
+            Some(Road {
+                ground: post.ground.clone(),
+                endpoint: post.endpoint.clone(),
+                to: self.targets(post, None)?,
+            })
+        });
+        let open = self.live.iter().map(|l| l.ground.clone()).collect();
+        let roads = Roads { best, open };
+        self.files.roads.send_if_modified(|shown| {
+            let differs = roads.differs(shown);
+            if differs {
+                *shown = roads;
+            }
+            differs
+        });
     }
 
     // Copies
@@ -1048,7 +1132,9 @@ impl Hub {
             lines,
             settings: self.settings.clone(),
             trouble,
+            transfers: vec![],
         };
+        self.show_roads();
         let differs = take_news(&mut self.announced, &status);
         *lock(&self.status) = status;
         if differs {
@@ -1205,6 +1291,7 @@ mod tests {
             options,
             Arc::default(),
             Arc::default(),
+            Arc::new(Files::new(None, "/nowhere".into())),
         );
         let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let ground = Ground::Tunnel(at);

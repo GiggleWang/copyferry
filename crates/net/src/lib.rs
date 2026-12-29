@@ -3,22 +3,27 @@
 //! Every place of this computer that a line can start from, its network card
 //! or a tunnel, has an endpoint of its own (`ground`). A connection between two
 //! of them is a session (`session`). The hub (`hub`) opens and ends sessions
-//! and picks the one to use. Clipboard content travels in `clips`.
+//! and picks the one to use. Clipboard content travels in `clips`, files in
+//! `files`, with the list of them in `board` and the disk in `store`.
 
+mod board;
 mod choose;
 mod clips;
 mod code;
+mod files;
 mod ground;
 mod hub;
 mod identity;
 mod interfaces;
+mod names;
 mod session;
+mod store;
 mod wire;
 
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -30,6 +35,7 @@ use copyferry_core::protocol::Reply;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use clips::Desk;
+use files::Files;
 use ground::Surroundings;
 use hub::{Command, Hub};
 
@@ -43,6 +49,8 @@ pub struct Options {
     /// False only in tests, which must stay on this computer.
     public: bool,
     pace: hub::Pace,
+    /// Where files go. Usually where the system says.
+    downloads: Option<PathBuf>,
 }
 
 impl Options {
@@ -52,13 +60,15 @@ impl Options {
             surroundings: Box::new(ground::System::default()),
             public: true,
             pace: hub::Pace::default(),
+            downloads: None,
         }
     }
 
-    /// Uses only these ports of this computer.
+    /// Uses only these ports of this computer, and not the real downloads.
     #[cfg(feature = "test-util")]
-    pub fn loopback(name: String, ports: Vec<u16>) -> Self {
+    pub fn loopback(name: String, ports: Vec<u16>, downloads: PathBuf) -> Self {
         Self {
+            downloads: Some(downloads),
             surroundings: Box::new(ground::Loopback(ports)),
             public: false,
             ..Self::new(name)
@@ -70,13 +80,14 @@ pub struct Net {
     commands: UnboundedSender<Command>,
     status: Arc<Mutex<LinkStatus>>,
     desk: Arc<Desk>,
+    files: Arc<Files>,
     ended: Mutex<Receiver<()>>,
 }
 
 impl Net {
     /// Returns at once. Trouble shows up in the status, because the history
     /// works without a channel.
-    pub fn start(dir: &Path, inlet: Inlet, options: Options) -> Arc<Self> {
+    pub fn start(dir: &Path, inlet: Inlet, mut options: Options) -> Arc<Self> {
         let (commands, inbox) = unbounded_channel();
         let (end, ended) = channel();
         let status = Arc::new(Mutex::new(LinkStatus {
@@ -85,10 +96,13 @@ impl Net {
             ..LinkStatus::default()
         }));
         let desk = Arc::new(Desk::default());
+        let files = Files::new(options.downloads.take(), dir.join("parts"));
+        let files = Arc::new(files);
         let net = Arc::new(Self {
             commands,
             status: status.clone(),
             desk: desk.clone(),
+            files: files.clone(),
             ended: Mutex::new(ended),
         });
         let dir = dir.to_owned();
@@ -98,7 +112,7 @@ impl Net {
                 inlet: inlet.clone(),
                 _end: end,
             };
-            let result = run(&dir, inbox, inlet, options, status, desk);
+            let result = run(&dir, inbox, inlet, options, status, desk, files);
             farewell.say(result);
         };
         let thread = std::thread::Builder::new().name("copyferry-net".into());
@@ -150,7 +164,9 @@ impl Link for Net {
     }
 
     fn status(&self) -> LinkStatus {
-        lock(&self.status).clone()
+        let mut status = lock(&self.status).clone();
+        status.transfers = self.files.board.list();
+        status
     }
 }
 
@@ -161,13 +177,15 @@ fn run(
     options: Options,
     status: Arc<Mutex<LinkStatus>>,
     desk: Arc<Desk>,
+    files: Arc<Files>,
 ) -> Result<()> {
+    files.sweep();
     let key = identity::identity(dir)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(4)
+        .max_blocking_threads(8)
         .build()?;
-    runtime.block_on(Hub::new(key, inlet, options, status, desk).run(inbox));
+    runtime.block_on(Hub::new(key, inlet, options, status, desk, files).run(inbox));
     runtime.shutdown_timeout(Duration::from_millis(200));
     Ok(())
 }

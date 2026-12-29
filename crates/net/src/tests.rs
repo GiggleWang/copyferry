@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
 use copyferry_core::content::{self, Content};
-use copyferry_core::link::{Line, Link, LinkRequest, LinkSettings, LinkStatus};
+use copyferry_core::link::TransferState::{self, Cancelled, Done, Failed, Running as Moving};
+use copyferry_core::link::{Line, Link, LinkRequest, LinkSettings, LinkStatus, Transfer};
 use copyferry_core::protocol::{Host, Reply, Request};
 use copyferry_core::service::Service;
 use iroh::endpoint::{Connection, ConnectionError, Endpoint, presets};
@@ -158,6 +159,7 @@ impl Computer {
             surroundings: Box::new(self.place.clone()),
             public: false,
             pace: quick(),
+            downloads: Some(self.downloads()),
         };
         let net = Net::start(self.dir.path(), service.inlet(), options);
         service.attach(net.clone());
@@ -252,6 +254,71 @@ impl Computer {
 
     fn connected(&self) -> bool {
         self.status().active.is_some()
+    }
+
+    fn downloads(&self) -> PathBuf {
+        self.dir.path().join("downloads")
+    }
+
+    /// What is in the downloads folder, hidden files too.
+    fn files(&self) -> Vec<String> {
+        let Ok(all) = std::fs::read_dir(self.downloads()) else {
+            return vec![];
+        };
+        let name = |e: std::io::Result<std::fs::DirEntry>| e.unwrap().file_name();
+        let mut all: Vec<_> = all.map(|e| name(e).into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    /// Makes a file to send.
+    fn file(&self, name: &str, content: &[u8]) -> PathBuf {
+        let dir = self.dir.path().join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), content).unwrap();
+        dir.join(name)
+    }
+
+    /// Makes a file that takes a while, but no space.
+    fn long_file(&self, name: &str) -> PathBuf {
+        let path = self.file(name, b"");
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(4 << 30).unwrap();
+        path
+    }
+
+    fn try_send(&self, files: &[&Path]) -> Reply {
+        let path = |p: &&Path| p.to_str().unwrap().to_owned();
+        self.link(LinkRequest::Send {
+            paths: files.iter().map(path).collect(),
+        })
+    }
+
+    #[track_caller]
+    fn send(&self, files: &[&Path]) -> Vec<u64> {
+        match self.try_send(files) {
+            Reply::Sending(ids) => ids,
+            other => panic!("{}", explain(&other)),
+        }
+    }
+
+    fn cancel(&self, id: u64) {
+        assert!(self.link(LinkRequest::Cancel { ids: vec![id] }) == Reply::Done);
+    }
+
+    fn transfers(&self) -> Vec<Transfer> {
+        self.status().transfers
+    }
+
+    /// The states of all transfers, oldest first.
+    fn states(&self) -> Vec<TransferState> {
+        self.transfers().iter().map(|t| t.state).collect()
+    }
+
+    /// Whether the first transfer has begun to move.
+    fn moves(&self) -> bool {
+        let all = self.transfers();
+        all.first().is_some_and(|t| t.state == Moving && t.done > 0)
     }
 
     fn key(&self) -> SecretKey {
@@ -461,6 +528,34 @@ impl Stranger {
         self.runtime.block_on(connect).unwrap()
     }
 
+    fn connect_for_files(&self, to: &Computer, network: usize) -> Connection {
+        let at = TransportAddr::Ip(to.place.at(network));
+        let addr = EndpointAddr::from_parts(to.key().public(), [at]);
+        let connect = self.endpoint.connect(addr, crate::files::ALPN);
+        self.runtime.block_on(connect).unwrap()
+    }
+
+    /// Offers a file with this body and returns the last answer.
+    fn offer(&self, conn: &Connection, offer: &str, body: &[u8]) -> Option<String> {
+        self.runtime.block_on(async {
+            let (mut tx, rx) = conn.open_bi().await.ok()?;
+            let mut rx = Lines::new(rx);
+            tx.write_all(offer.as_bytes()).await.ok()?;
+            tx.write_all(b"\n").await.ok()?;
+            let first: serde_json::Value = wire::read(&mut rx).await?;
+            if first["why"].is_string() {
+                return Some(first["why"].as_str()?.to_owned());
+            }
+            if first["saved"] == true {
+                return Some("saved".into());
+            }
+            let _ = tx.write_all(body).await;
+            let _ = tx.finish();
+            let last: serde_json::Value = wire::read(&mut rx).await?;
+            Some(last["why"].as_str().unwrap_or("saved").to_owned())
+        })
+    }
+
     /// Everything the other side says before it ends the connection.
     fn listen(&self, conn: &Connection, hello: Option<&Hello>) -> (Vec<u8>, ConnectionError) {
         self.runtime.block_on(async {
@@ -479,6 +574,10 @@ impl Stranger {
 
     /// Introduces itself like a computer that is paired.
     fn enter(&self, conn: &Connection) -> (iroh::endpoint::SendStream, Lines) {
+        self.enter_as(conn, &about("evil"))
+    }
+
+    fn enter_as(&self, conn: &Connection, who: &About) -> (iroh::endpoint::SendStream, Lines) {
         self.runtime.block_on(async {
             let (mut tx, rx) = conn.open_bi().await.unwrap();
             let mut rx = Lines::new(rx);
@@ -487,7 +586,7 @@ impl Stranger {
                 secret: None,
             };
             wire::write(&mut tx, &hello).await.unwrap();
-            wire::write(&mut tx, &about("evil")).await.unwrap();
+            wire::write(&mut tx, who).await.unwrap();
             wire::read::<Hello>(&mut rx).await.unwrap();
             wire::read::<About>(&mut rx).await.unwrap();
             (tx, rx)
@@ -496,7 +595,11 @@ impl Stranger {
 
     /// Introduces itself and answers when asked whether it is there.
     fn stay(&self, conn: &Connection) {
-        let (mut tx, mut rx) = self.enter(conn);
+        self.stay_as(conn, &about("evil"));
+    }
+
+    fn stay_as(&self, conn: &Connection, who: &About) {
+        let (mut tx, mut rx) = self.enter_as(conn, who);
         self.runtime.spawn(async move {
             while let Some(message) = wire::read(&mut rx).await {
                 if matches!(message, Message::Ping) {
@@ -527,6 +630,7 @@ fn about(name: &str) -> About {
         relay: None,
         text: true,
         images: true,
+        files: true,
     }
 }
 
@@ -1037,4 +1141,319 @@ fn nothing_secret_is_printed() {
     );
     assert!(!shown.contains(&code[20..60]) && !shown.contains(&format!("{secret:?}")));
     assert!(Path::new(a.dir.path()).join("device.key").exists());
+}
+
+// Files
+
+fn noise(size: usize) -> Vec<u8> {
+    let mut x = 7u32;
+    let next = || {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    };
+    std::iter::repeat_with(next).take(size).collect()
+}
+
+fn digest(bytes: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).to_vec()
+}
+
+#[test]
+fn files_arrive_whole_and_replace_nothing() {
+    let (a, b) = paired(&[1]);
+    let big = noise(5_000_000);
+    let files = [
+        a.file("照片 1.png", &big),
+        a.file("empty", b""),
+        a.file("notes.txt", b"new"),
+    ];
+    std::fs::create_dir_all(b.downloads()).unwrap();
+    std::fs::write(b.downloads().join("notes.txt"), "old").unwrap();
+    let ids = a.send(&files.each_ref().map(|p| p.as_path()));
+    assert_eq!(ids.len(), 3);
+    until("all are there", || {
+        a.states() == [Done; 3] && b.states() == [Done; 3]
+    });
+    let expected = ["empty", "notes (1).txt", "notes.txt", "照片 1.png"];
+    assert_eq!(b.files(), expected);
+    let read = |name: &str| std::fs::read(b.downloads().join(name)).unwrap();
+    assert!(read("照片 1.png") == big);
+    assert_eq!(read("notes.txt"), b"old");
+    assert_eq!(read("notes (1).txt"), b"new");
+    let there = b.transfers();
+    assert!(there.iter().all(|t| t.incoming && t.done == t.size));
+    assert_eq!(there[2].name, "notes (1).txt");
+    let path = b.downloads().join("notes (1).txt");
+    assert_eq!(there[2].path.as_deref(), path.to_str());
+    assert!(
+        a.transfers()
+            .iter()
+            .all(|t| !t.incoming && t.path.is_none())
+    );
+    // And the other way.
+    b.send(&[&b.file("back", b"x")]);
+    until("back", || a.files() == ["back"]);
+    let left = std::fs::read_dir(b.dir.path().join("parts")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[test]
+fn what_cannot_be_sent_is_said_at_once() {
+    let (a, b) = paired(&[1]);
+    let good = a.file("good", b"x");
+    let says = |files: &[&Path], what: &str| {
+        let reply = a.try_send(files);
+        assert!(error(&reply).contains(what), "{}", explain(&reply));
+    };
+    says(&[&good, a.dir.path()], "文件夹");
+    says(&[&good.with_file_name("nothing")], "找不到 nothing");
+    says(&[Path::new("good")], "完整路径");
+    says(&[Path::new("/dev/null")], "不是普通文件");
+    says(&[], "没有");
+    says(&vec![good.as_path(); 201], "200");
+    let huge = a.long_file("huge");
+    let file = std::fs::File::options().write(true).open(&huge).unwrap();
+    // More than some file systems allow.
+    if file.set_len((64 << 30) + 1).is_ok() {
+        says(&[&huge], "64 GB");
+    }
+    assert!(a.transfers().is_empty(), "all or nothing");
+    let networks = Networks::default();
+    let alone = Computer::new("c", &networks, &[1]);
+    let reply = alone.try_send(&[&good]);
+    assert!(error(&reply).contains("配对"), "{}", explain(&reply));
+    let mut b = b;
+    b.stop();
+    until("alone", || !a.connected());
+    says(&[&good], "未连接");
+}
+
+#[test]
+fn copies_overtake_a_long_file() {
+    let (a, b) = paired(&[1]);
+    a.send(&[&a.long_file("long")]);
+    until("on its way", || b.moves());
+    for n in 0..5 {
+        let start = Instant::now();
+        a.copy_text(&format!("a{n}"));
+        until("arrives", || b.received().contains(&text(&format!("a{n}"))));
+        b.copy_text(&format!("b{n}"));
+        until("arrives", || a.received().contains(&text(&format!("b{n}"))));
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(1), "{time:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(a.connected() && b.connected());
+    assert_eq!((a.states(), b.states()), (vec![Moving], vec![Moving]));
+}
+
+#[test]
+fn either_side_can_cancel() {
+    let (a, b) = paired(&[1]);
+    let small = a.file("small", b"x");
+    let ids = a.send(&[&a.long_file("1"), &a.long_file("2"), &small]);
+    until("on its way", || b.moves());
+    // One that has not begun.
+    a.cancel(ids[1]);
+    a.cancel(ids[0]);
+    until("the rest goes on", || b.files() == ["small"]);
+    assert_eq!(a.states(), [Cancelled, Cancelled, Done]);
+    assert_eq!(b.states(), [Cancelled, Done]);
+    assert_eq!(a.transfers()[0].why, None);
+    assert_eq!(b.transfers()[0].why.as_deref(), Some("对方已取消"));
+
+    a.send(&[&a.long_file("3"), &small]);
+    until("on its way", || {
+        b.transfers().get(2).is_some_and(|t| t.done > 0)
+    });
+    b.cancel(b.transfers()[2].id);
+    until("the rest goes on", || b.files() == ["small", "small (1)"]);
+    until("a knows", || a.states()[3..] == [Cancelled, Done]);
+    assert_eq!(a.transfers()[3].why.as_deref(), Some("对方已取消"));
+    assert_eq!(b.transfers()[2].why, None);
+}
+
+#[test]
+fn a_line_that_breaks_during_a_file_is_replaced() {
+    let (a, b) = paired(&[1, 2]);
+    a.configure(|s| s.line = line(&b, 1));
+    until("as wished", || a.uses(&line(&b, 1)));
+    let content = noise(60_000_000);
+    a.send(&[&a.file("f", &content), &a.file("g", b"x")]);
+    until("on its way", || b.moves());
+    b.place.leave(1);
+    b.net_looks_around();
+    until("arrives", || b.files() == ["f", "g"]);
+    assert!(std::fs::read(b.downloads().join("f")).unwrap() == content);
+    until("both know", || a.states() == [Done; 2]);
+    assert_eq!(b.states(), [Done; 2], "it is still the same file");
+}
+
+#[test]
+fn unpairing_and_leaving_end_transfers() {
+    let (a, mut b) = paired(&[1]);
+    a.send(&[&a.long_file("1"), &a.long_file("2")]);
+    until("on its way", || b.moves());
+    assert!(b.link(LinkRequest::Unpair) == Reply::Done);
+    until("over", || {
+        a.states() == [Cancelled; 2] && b.states() == [Cancelled]
+    });
+    until("nothing is left", || b.files().is_empty());
+
+    assert!(a.pair(&b.code()) == Reply::Done);
+    until("again", || a.connected() && b.connected());
+    a.send(&[&a.long_file("3"), &a.long_file("4")]);
+    until("on its way", || {
+        a.transfers().get(2).is_some_and(|t| t.done > 0) && !b.files().is_empty()
+    });
+    b.stop();
+    until("nothing is left", || b.files().is_empty());
+    // Not for every file that waits.
+    let start = Instant::now();
+    while a.states()[2..] != [Failed; 2] {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(a.transfers()[3].why.as_ref().unwrap().contains("断开"));
+}
+
+#[test]
+fn leftovers_of_a_crash_go_at_the_next_start() {
+    let (_, mut b) = paired(&[1]);
+    b.stop();
+    std::fs::create_dir_all(b.downloads()).unwrap();
+    let parts = b.dir.path().join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let left = b.downloads().join(".copyferry-1.part");
+    let other = b.downloads().join("mine.part");
+    for (n, path) in [&left, &other].into_iter().enumerate() {
+        std::fs::write(path, "x").unwrap();
+        std::fs::write(parts.join(n.to_string()), path.to_str().unwrap()).unwrap();
+    }
+    b.start();
+    until("gone", || b.files() == ["mine.part"]);
+    until("forgotten", || {
+        std::fs::read_dir(&parts).unwrap().count() == 0
+    });
+}
+
+#[test]
+fn a_file_that_changes_on_the_way_does_not_arrive() {
+    let (a, b) = paired(&[1]);
+    let path = a.long_file("log");
+    a.send(&[&path]);
+    until("on its way", || b.moves());
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(1000).unwrap();
+    until("noticed", || {
+        a.states() == [Failed] && b.states() == [Failed]
+    });
+    assert!(a.transfers()[0].why.as_ref().unwrap().contains("变"));
+    until("nothing is left", || b.files().is_empty());
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_is_explained_on_both_sides() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b) = paired(&[1]);
+    std::fs::create_dir_all(b.downloads()).unwrap();
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(b.downloads(), mode).unwrap();
+    };
+    allow(0o500);
+    a.send(&[&a.file("f", b"x")]);
+    until("refused", || {
+        a.states() == [Failed] && b.states() == [Failed]
+    });
+    allow(0o700);
+    for c in [&a, &b] {
+        assert!(c.transfers()[0].why.as_ref().unwrap().contains("权限"));
+    }
+    a.copy_text("still works");
+    until("arrives", || b.received().len() == 1);
+}
+
+#[test]
+fn a_partner_that_misbehaves_writes_nothing_harmful() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    let evil = Stranger::new(b.key());
+    let conn = evil.connect_for_files(&a, 1);
+    let offer = |name: &str, size: u64, body: &[u8]| {
+        static KEY: AtomicU16 = AtomicU16::new(0);
+        let key = KEY.fetch_add(1, Ordering::Relaxed);
+        let offer = serde_json::json!({ "key": key, "name": name, "size": size });
+        evil.offer(&conn, &offer.to_string(), body)
+    };
+    let whole = |content: &[u8]| [content, &digest(content)].concat();
+    for name in ["../up", "/etc/x", "a/b", "..", ".", "", "a\0b"] {
+        assert_eq!(
+            offer(name, 1, &whole(b"x")).as_deref(),
+            Some("文件名无效"),
+            "{name}"
+        );
+    }
+    assert!(offer("huge", u64::MAX, b"").unwrap().contains("64 GB"));
+    assert!(offer("large", 60 << 30, b"").is_none_or(|w| w != "saved"));
+    assert!(offer("short", 10, &whole(b"x")).unwrap().contains("不完整"));
+    assert!(offer("wrong", 1, &[0; 33]).unwrap().contains("校验"));
+    assert_eq!(evil.offer(&conn, "no json", b""), None);
+    assert_eq!(evil.offer(&conn, &"x".repeat(100_000), b""), None);
+    assert!(a.files().is_empty());
+    assert_eq!(
+        offer("a\u{202e}b\n", 1, &whole(b"x")).as_deref(),
+        Some("saved")
+    );
+    assert_eq!(a.files(), ["a_b_"]);
+    let long = "长".repeat(200) + ".txt";
+    for _ in 0..2 {
+        assert_eq!(offer(&long, 1, &whole(b"x")).as_deref(), Some("saved"));
+    }
+    assert_eq!(a.files().len(), 3);
+    assert!(a.files().iter().all(|f| f.len() <= 255));
+    // Said again because the answer got lost.
+    let twice = r#"{"key":70000,"name":"once","size":1}"#;
+    for _ in 0..2 {
+        assert_eq!(
+            evil.offer(&conn, twice, &whole(b"x")).as_deref(),
+            Some("saved")
+        );
+    }
+    assert_eq!(a.files().len(), 4);
+    // Many connections do not pile up.
+    let more: Vec<_> = (0..20).map(|_| evil.connect_for_files(&a, 1)).collect();
+    settle();
+    let open = more.iter().filter(|c| c.close_reason().is_none()).count();
+    assert!(open <= 4, "{open}");
+}
+
+#[test]
+fn strangers_cannot_send_files() {
+    let (a, _b) = paired(&[1]);
+    let stranger = Stranger::new(SecretKey::from_bytes(&[9; 32]));
+    let conn = stranger.connect_for_files(&a, 1);
+    let end = stranger.runtime.block_on(conn.closed());
+    assert_eq!(code_of(&end), u64::from(wire::close::REFUSED));
+    assert!(a.transfers().is_empty() && a.files().is_empty());
+}
+
+#[test]
+fn an_older_partner_is_not_sent_files() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    let old = Stranger::new(b.key());
+    let conn = old.connect(&a, 1);
+    // `About` of the first version does not mention files.
+    old.stay_as(
+        &conn,
+        &About {
+            files: false,
+            ..about("old")
+        },
+    );
+    until("connected", || a.connected());
+    let reply = a.try_send(&[&a.file("f", b"x")]);
+    assert!(error(&reply).contains("更新"), "{}", explain(&reply));
 }

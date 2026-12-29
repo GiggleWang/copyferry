@@ -534,6 +534,7 @@ dependencies = [
 name = "copyferry-net"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "copyferry-core",
  "data-encoding",
  "iroh",
@@ -541,6 +542,7 @@ dependencies = [
  "netdev",
  "netwatch",
  "rand",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

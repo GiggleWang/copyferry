@@ -239,7 +239,13 @@ fn run(command: Command) -> Result<()> {
                 std::mem::forget(events);
                 Box::new(LatestOnly::default())
             }),
-            (!loopback.is_empty()).then(|| Options::loopback(device_name(), loopback)),
+            match loopback[..] {
+                [] => None,
+                _ => {
+                    let downloads = data_dir()?.join("downloads");
+                    Some(Options::loopback(device_name(), loopback, downloads))
+                }
+            },
             icon,
         ),
         Command::Daemon { .. } => daemon::run(

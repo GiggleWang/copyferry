@@ -52,6 +52,9 @@ pub struct About {
     pub relay: Option<RelayUrl>,
     pub text: bool,
     pub images: bool,
+    /// Whether it takes files. The first version did not.
+    #[serde(default)]
+    pub files: bool,
 }
 
 impl About {
@@ -92,15 +95,17 @@ pub enum Message {
 pub type Lines = BufReader<RecvStream>;
 
 pub async fn read<T: DeserializeOwned>(from: &mut Lines) -> Option<T> {
+    hear(from).await.ok()?
+}
+
+/// The same, but says when the stream itself failed.
+pub async fn hear<T: DeserializeOwned>(from: &mut Lines) -> std::io::Result<Option<T>> {
     let mut line = Vec::new();
-    from.take(MAX_LINE)
-        .read_until(b'\n', &mut line)
-        .await
-        .ok()?;
+    from.take(MAX_LINE).read_until(b'\n', &mut line).await?;
     if line.pop() != Some(b'\n') {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_slice(&line).ok()
+    Ok(serde_json::from_slice(&line).ok())
 }
 
 pub async fn write(to: &mut SendStream, what: &impl Serialize) -> Option<()> {
@@ -133,6 +138,7 @@ mod tests {
             relay: None,
             text: true,
             images: true,
+            files: true,
         };
         let tidy = about.clone().tidy();
         assert_eq!(tidy.name, format!("a{}", "b".repeat(63)));

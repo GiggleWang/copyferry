@@ -29,3 +29,7 @@ unicode-segmentation = "1"
 lto = true
 codegen-units = 1
 strip = true
+
+# Tests send files of a size that would take minutes without this.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -35,6 +35,15 @@ pub enum LinkRequest {
     },
     Unpair,
     Configure(LinkSettings),
+    /// Sends these files, given by their full paths. Answered with `Sending`
+    /// as soon as all of them are found to be readable.
+    Send {
+        paths: Vec<String>,
+    },
+    /// Ends these transfers, in whichever direction.
+    Cancel {
+        ids: Vec<u64>,
+    },
 }
 
 impl fmt::Debug for LinkRequest {
@@ -208,6 +217,50 @@ pub struct LinkStatus {
     pub settings: LinkSettings,
     /// Why there is no connection, when more is known than "not there".
     pub trouble: Option<String>,
+    /// Files on their way, and those that ended a short while ago.
+    #[serde(default)]
+    pub transfers: Vec<Transfer>,
+}
+
+/// A file on its way to or from the other computer.
+// No Debug: file names must not reach logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transfer {
+    /// Counts from the start of the service.
+    pub id: u64,
+    pub name: String,
+    pub incoming: bool,
+    /// In bytes, like `done`.
+    pub size: u64,
+    pub done: u64,
+    pub state: TransferState,
+    /// Why it failed, or that the other side cancelled it.
+    pub why: Option<String>,
+    /// Where a file that was received is now.
+    pub path: Option<String>,
+}
+
+impl fmt::Debug for Transfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Transfer({}, {:?})", self.id, self.state)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    /// For its turn, or for a new connection.
+    Waiting,
+    Running,
+    Done,
+    Cancelled,
+    Failed,
+}
+
+impl TransferState {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +322,7 @@ mod tests {
     #[test]
     fn speaks_like_the_mac_app() {
         // The same texts are in mac/Tests/CopyferryKitTests/LinkTests.swift.
-        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","on":false,"text":true,"images":false},"trouble":null}"#;
+        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","on":false,"text":true,"images":false},"trouble":null,"transfers":[]}"#;
         let parsed: LinkStatus = serde_json::from_str(status).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), status);
         let configure = r#"{"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure","on":false,"op":"link","public_server":"https:\/\/relay.example.com","text":true}"#;
@@ -290,6 +343,46 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn transfers_speak_like_the_mac_app() {
+        // The same texts are in mac/Tests/CopyferryKitTests/TransferTests.swift.
+        let one = r#"{"id":7,"name":"a.zip","incoming":true,"size":10,"done":4,"state":"running","why":null,"path":null}"#;
+        let parsed: Transfer = serde_json::from_str(one).unwrap();
+        assert_eq!(parsed.state, TransferState::Running);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), one);
+        for (state, active) in [
+            (TransferState::Waiting, true),
+            (TransferState::Running, true),
+            (TransferState::Done, false),
+            (TransferState::Cancelled, false),
+            (TransferState::Failed, false),
+        ] {
+            assert_eq!(state.is_active(), active);
+        }
+        for (json, expected) in [
+            (
+                r#"{"link":"send","op":"link","paths":["/a b"]}"#,
+                LinkRequest::Send {
+                    paths: vec!["/a b".into()],
+                },
+            ),
+            (
+                r#"{"ids":[7,8],"link":"cancel","op":"link"}"#,
+                LinkRequest::Cancel { ids: vec![7, 8] },
+            ),
+        ] {
+            let request: crate::protocol::Request = serde_json::from_str(json).unwrap();
+            assert!(request == crate::protocol::Request::Link(expected));
+        }
+        let reply = serde_json::to_string(&Reply::Sending(vec![7])).unwrap();
+        assert_eq!(reply, r#"{"op":"sending","data":[7]}"#);
+        // An older service says nothing about files.
+        let mut old = serde_json::to_value(LinkStatus::default()).unwrap();
+        old.as_object_mut().unwrap().remove("transfers");
+        let old: LinkStatus = serde_json::from_value(old).unwrap();
+        assert!(old.transfers.is_empty());
     }
 
     #[test]

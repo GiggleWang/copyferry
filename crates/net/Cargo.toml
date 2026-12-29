@@ -11,6 +11,7 @@ test-util = ["copyferry-core/test-util"]
 
 [dependencies]
 copyferry-core = { path = "../core" }
+bytes = "1"
 data-encoding = "2"
 # Exact, because how lines are chosen inside is not part of its promises.
 iroh = { version = "=1.7.0", default-features = false, features = ["fast-apple-datapath", "portmapper", "tls-ring-ml-kem"] }
@@ -19,6 +20,7 @@ netdev = "0.48"
 # The same that iroh uses, to hear about a new network or waking up.
 netwatch = "0.20.3"
 rand = "0.10"
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

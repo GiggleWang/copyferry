@@ -58,12 +58,16 @@ pub enum Request {
 pub enum Reply {
     Entries(Vec<Entry>),
     Text(String),
-    Image { png_base64: String },
+    Image {
+        png_base64: String,
+    },
     Done,
     Cleared(usize),
     Status(Status),
     Settings(Settings),
     Revision(u64),
+    /// The numbers of the transfers, in the order of the paths.
+    Sending(Vec<u64>),
     Error(String),
 }
 

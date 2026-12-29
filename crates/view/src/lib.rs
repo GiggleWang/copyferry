@@ -4,6 +4,7 @@ pub mod history;
 pub mod link;
 pub mod overview;
 pub mod settings;
+pub mod transfer;
 pub mod wording;
 
 use copyferry_core::Result;
