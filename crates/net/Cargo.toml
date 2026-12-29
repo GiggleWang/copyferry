@@ -9,14 +9,18 @@ publish.workspace = true
 copyferry-core = { path = "../core" }
 data-encoding = "2"
 # Exact, because how lines are chosen inside is not part of its promises.
-iroh = "=1.7.0"
+iroh = { version = "=1.7.0", default-features = false, features = ["fast-apple-datapath", "portmapper", "tls-ring-ml-kem"] }
+n0-watcher = "1"
 netdev = "0.48"
+# The same that iroh uses, to hear about a new network or waking up.
+netwatch = "0.20.3"
 rand = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 copyferry-core = { path = "../core", features = ["test-util"] }
 tempfile.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread"] }

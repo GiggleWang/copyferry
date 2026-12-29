@@ -259,7 +259,8 @@ fn record(shared: &Weak<Shared>, inbox: &Receiver<ClipEvent>) {
     }
 }
 
-fn device_name() -> String {
+/// What this computer calls itself.
+pub fn device_name() -> String {
     let name = rustix::system::uname();
     let name = name.nodename().to_string_lossy();
     name.strip_suffix(".local").unwrap_or(&name).to_owned()

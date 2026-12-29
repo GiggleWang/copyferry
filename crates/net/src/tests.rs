@@ -1,0 +1,964 @@
+//! Two computers on this one, with a fake clipboard each. All sockets are
+//! bound to 127.0.0.1 and nothing outside is contacted.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
+use copyferry_core::content::{self, Content};
+use copyferry_core::link::{Line, Link, LinkRequest, LinkSettings, LinkStatus};
+use copyferry_core::protocol::{Host, Reply, Request};
+use copyferry_core::service::Service;
+use iroh::endpoint::{Connection, ConnectionError, Endpoint, presets};
+use iroh::{EndpointAddr, RelayMode, SecretKey, TransportAddr};
+use tempfile::TempDir;
+
+use crate::code::Code;
+use crate::ground::{Ground, Surroundings};
+use crate::hub::Pace;
+use crate::identity::identity;
+use crate::wire::{self, About, Hello, Lines, Message};
+use crate::{Net, Options};
+
+/// Which network each port belongs to. The same number is the same network.
+type Networks = Arc<Mutex<HashMap<u16, usize>>>;
+
+const CARD: usize = 0;
+
+/// Not from the range of the system, which would give a port that is free for a
+/// moment to somebody else.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 20) as u16 * 500;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 500;
+        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Place {
+    networks: Networks,
+    grounds: Arc<Mutex<Vec<(usize, Ground)>>>,
+}
+
+impl Place {
+    fn new(networks: &Networks, of: &[usize]) -> Self {
+        let place = Self {
+            networks: networks.clone(),
+            grounds: Arc::default(),
+        };
+        of.iter().for_each(|n| place.join(*n));
+        place
+    }
+
+    fn join(&self, network: usize) {
+        self.join_at(network, free_port());
+    }
+
+    fn join_at(&self, network: usize, port: u16) {
+        self.networks.lock().unwrap().insert(port, network);
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let ground = match network {
+            CARD => Ground::Card {
+                v4: Some(at),
+                v6: None,
+            },
+            _ => Ground::Tunnel(at.into()),
+        };
+        self.grounds.lock().unwrap().push((network, ground));
+    }
+
+    fn leave(&self, network: usize) {
+        self.grounds.lock().unwrap().retain(|(n, _)| *n != network);
+    }
+
+    fn at(&self, network: usize) -> SocketAddr {
+        let grounds = self.grounds.lock().unwrap();
+        match grounds.iter().find(|(n, _)| *n == network).unwrap().1 {
+            Ground::Card { v4, .. } => v4.unwrap().into(),
+            Ground::Tunnel(at) => at,
+        }
+    }
+}
+
+impl Surroundings for Place {
+    fn grounds(&self) -> Vec<Ground> {
+        let grounds = self.grounds.lock().unwrap();
+        grounds.iter().map(|(_, g)| g.clone()).collect()
+    }
+
+    fn towards(&self, to: SocketAddr) -> Option<Ground> {
+        let network = *self.networks.lock().unwrap().get(&to.port())?;
+        let grounds = self.grounds.lock().unwrap();
+        let found = grounds.iter().find(|(n, _)| *n == network);
+        found.map(|(_, g)| g.clone())
+    }
+}
+
+struct Computer {
+    name: &'static str,
+    dir: TempDir,
+    place: Place,
+    running: Option<Running>,
+}
+
+struct Running {
+    service: Service,
+    net: Arc<Net>,
+    events: Sender<ClipEvent>,
+    written: Arc<Mutex<Vec<Content>>>,
+}
+
+fn quick() -> Pace {
+    Pace {
+        ping: Duration::from_millis(200),
+        patience: Duration::from_secs(1),
+        retries: &[50, 100, 200],
+        wish: Duration::from_millis(300),
+        look: Duration::from_secs(1),
+    }
+}
+
+impl Computer {
+    fn new(name: &'static str, networks: &Networks, of: &[usize]) -> Self {
+        let mut computer = Self {
+            name,
+            dir: tempfile::tempdir().unwrap(),
+            place: Place::new(networks, of),
+            running: None,
+        };
+        computer.start();
+        computer
+    }
+
+    fn start(&mut self) {
+        let (tx, rx) = channel();
+        let clipboard = FakeClipboard::default();
+        let written = clipboard.written.clone();
+        let service = Service::start(
+            self.dir.path(),
+            Host::Daemon,
+            Box::new(move |events| {
+                tx.send(events).unwrap();
+                Box::new(clipboard)
+            }),
+            || {},
+        );
+        let service = service.unwrap();
+        let options = Options {
+            name: self.name.into(),
+            surroundings: Box::new(self.place.clone()),
+            public: false,
+            pace: quick(),
+        };
+        let net = Net::start(self.dir.path(), service.inlet(), options);
+        service.attach(net.clone());
+        self.running = Some(Running {
+            service,
+            net,
+            events: rx.recv().unwrap(),
+            written,
+        });
+    }
+
+    fn stop(&mut self) {
+        let running = self.running.take().unwrap();
+        let start = Instant::now();
+        running.net.stop();
+        running.service.stop().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "stops quickly");
+    }
+
+    fn on(&self) -> &Running {
+        self.running.as_ref().unwrap()
+    }
+
+    fn link(&self, r: LinkRequest) -> Reply {
+        self.on().service.handle(Request::Link(r))
+    }
+
+    fn status(&self) -> LinkStatus {
+        self.on().net.status()
+    }
+
+    fn code(&self) -> String {
+        match self.link(LinkRequest::PairCode) {
+            Reply::Text(code) => code,
+            other => panic!("{}", explain(&other)),
+        }
+    }
+
+    fn pair(&self, code: &str) -> Reply {
+        self.link(LinkRequest::Pair { code: code.into() })
+    }
+
+    fn configure(&self, change: impl FnOnce(&mut LinkSettings)) {
+        let mut settings = self.status().settings;
+        change(&mut settings);
+        assert!(self.link(LinkRequest::Configure(settings)) == Reply::Done);
+    }
+
+    fn copy(&self, content: &Content) {
+        let event = ClipEvent::Copied {
+            content: content.clone(),
+            app: None,
+        };
+        self.on().events.send(event).unwrap();
+    }
+
+    fn copy_text(&self, s: &str) {
+        self.copy(&text(s));
+    }
+
+    /// What the channel put on the clipboard.
+    fn received(&self) -> Vec<Content> {
+        self.on().written.lock().unwrap().clone()
+    }
+
+    fn history(&self) -> usize {
+        match self.on().service.handle(Request::List { limit: 1000 }) {
+            Reply::Entries(e) => e.len(),
+            other => panic!("{}", explain(&other)),
+        }
+    }
+
+    /// What a person would paste now.
+    fn latest(&self) -> String {
+        match self.on().service.handle(Request::List { limit: 1 }) {
+            Reply::Entries(e) => e[0].preview.clone(),
+            other => panic!("{}", explain(&other)),
+        }
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        self.status().lines.into_iter().map(|l| l.line).collect()
+    }
+
+    fn uses(&self, line: &Line) -> bool {
+        self.status().active.is_some_and(|a| a.line == *line)
+    }
+
+    fn connected(&self) -> bool {
+        self.status().active.is_some()
+    }
+
+    fn key(&self) -> SecretKey {
+        identity(self.dir.path()).unwrap()
+    }
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        if let Some(r) = &self.running {
+            r.net.stop();
+        }
+    }
+}
+
+fn explain(r: &Reply) -> String {
+    match r {
+        Reply::Error(e) => e.clone(),
+        Reply::Done => "done".into(),
+        _ => "something else".into(),
+    }
+}
+
+fn error(r: &Reply) -> &str {
+    match r {
+        Reply::Error(e) => e,
+        _ => panic!("no error"),
+    }
+}
+
+fn text(s: &str) -> Content {
+    content::text(s.into()).unwrap()
+}
+
+/// Does not compress, so that it takes a while.
+fn picture(side: u32) -> Content {
+    let mut bmp = Vec::new();
+    let size = side * side * 4;
+    bmp.extend(b"BM");
+    bmp.extend((54 + size).to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend(54u32.to_le_bytes());
+    bmp.extend(40u32.to_le_bytes());
+    bmp.extend(side.to_le_bytes());
+    bmp.extend(side.to_le_bytes());
+    bmp.extend(1u16.to_le_bytes());
+    bmp.extend(32u16.to_le_bytes());
+    bmp.extend([0; 24]);
+    let mut x = 1u32;
+    bmp.extend((0..size).map(|_| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    }));
+    content::image(&bmp).unwrap()
+}
+
+#[track_caller]
+fn until(what: &str, condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Long enough for anything on its way to arrive.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+fn line(c: &Computer, network: usize) -> Line {
+    Line::Address(c.place.at(network).to_string())
+}
+
+/// Two computers that share these networks, paired and connected on all.
+fn paired(of: &[usize]) -> (Computer, Computer) {
+    let networks = Networks::default();
+    let a = Computer::new("a", &networks, of);
+    let b = Computer::new("b", &networks, of);
+    let reply = b.pair(&a.code());
+    assert!(reply == Reply::Done, "{}", explain(&reply));
+    until("connected", || {
+        a.status().lines.len() == of.len() && b.status().lines.len() == of.len()
+    });
+    (a, b)
+}
+
+// Pairing
+
+#[test]
+fn a_code_pairs_two_computers_for_good() {
+    let (mut a, mut b) = paired(&[1]);
+    assert_eq!(a.status().peer.unwrap().name, "b");
+    assert_eq!(b.status().peer.unwrap().name, "a");
+    assert_eq!(a.status().peer.unwrap().id, b.key().public().to_string());
+    a.stop();
+    until("b notices", || !b.connected());
+    b.stop();
+    b.start();
+    a.start();
+    until("again", || a.connected() && b.connected());
+}
+
+#[test]
+fn a_code_works_once_and_not_for_long() {
+    let networks = Networks::default();
+    let [a, b, c] = ["a", "b", "c"].map(|n| Computer::new(n, &networks, &[1]));
+    let first = a.code();
+    let code = a.code();
+    assert!(error(&b.pair(&first)).contains("重新生成"), "replaced");
+    assert!(b.pair(&code) == Reply::Done);
+    assert!(error(&c.pair(&code)).contains("重新生成"), "used");
+    assert_eq!(a.status().peer.unwrap().name, "b");
+    assert!(c.status().peer.is_none());
+
+    let code = a.code();
+    a.on().net.age_offer();
+    assert!(error(&c.pair(&code)).contains("重新生成"), "expired");
+    assert!(b.pair(&a.code()) == Reply::Done, "again with the same one");
+}
+
+#[test]
+fn useless_codes_are_explained() {
+    let networks = Networks::default();
+    let a = Computer::new("a", &networks, &[1]);
+    assert!(error(&a.pair("copyferry-abc")).contains("配对码"));
+    assert!(error(&a.pair(&a.code())).contains("这台电脑"));
+}
+
+#[test]
+fn a_new_partner_replaces_the_old_one() {
+    let networks = Networks::default();
+    let [a, b, c] = ["a", "b", "c"].map(|n| Computer::new(n, &networks, &[1]));
+    assert!(b.pair(&a.code()) == Reply::Done);
+    until("connected", || a.connected() && b.connected());
+    assert!(c.pair(&a.code()) == Reply::Done);
+    until("changed", || {
+        a.status().peer.is_some_and(|p| p.name == "c") && b.status().peer.is_none()
+    });
+    until("connected", || a.connected() && c.connected());
+    a.copy_text("for c");
+    until("arrives", || c.received().len() == 1);
+    assert!(b.received().is_empty());
+}
+
+#[test]
+fn unpairing_reaches_the_other_side() {
+    let (a, b) = paired(&[1, 2]);
+    assert!(a.link(LinkRequest::Unpair) == Reply::Done);
+    until("both", || {
+        a.status().peer.is_none() && b.status().peer.is_none()
+    });
+    assert!(b.status().trouble.unwrap().contains("取消了配对"));
+    settle();
+    assert!(!a.connected() && !b.connected());
+    a.copy_text("private");
+    settle();
+    assert!(b.received().is_empty());
+}
+
+#[test]
+fn unpairing_while_the_other_side_is_away() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    assert!(a.link(LinkRequest::Unpair) == Reply::Done);
+    b.start();
+    until("explained", || {
+        b.status().trouble.is_some_and(|t| t.contains("重新配对"))
+    });
+}
+
+// Strangers and partners that misbehave
+
+struct Stranger {
+    runtime: tokio::runtime::Runtime,
+    endpoint: Endpoint,
+}
+
+impl Stranger {
+    fn new(key: SecretKey) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let endpoint = runtime.block_on(async {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(key)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .bind()
+                .await
+                .unwrap()
+        });
+        Self { runtime, endpoint }
+    }
+
+    fn connect(&self, to: &Computer, network: usize) -> Connection {
+        let at = TransportAddr::Ip(to.place.at(network));
+        let addr = EndpointAddr::from_parts(to.key().public(), [at]);
+        let connect = self.endpoint.connect(addr, wire::ALPN);
+        self.runtime.block_on(connect).unwrap()
+    }
+
+    /// Everything the other side says before it ends the connection.
+    fn listen(&self, conn: &Connection, hello: Option<&Hello>) -> (Vec<u8>, ConnectionError) {
+        self.runtime.block_on(async {
+            let mut heard = Vec::new();
+            if let Ok((mut tx, mut rx)) = conn.open_bi().await {
+                if let Some(hello) = hello {
+                    wire::write(&mut tx, hello).await;
+                }
+                while let Ok(Some(chunk)) = rx.read_chunk(1000).await {
+                    heard.extend_from_slice(&chunk);
+                }
+            }
+            (heard, conn.closed().await)
+        })
+    }
+
+    /// Introduces itself like a computer that is paired.
+    fn enter(&self, conn: &Connection) -> (iroh::endpoint::SendStream, Lines) {
+        self.runtime.block_on(async {
+            let (mut tx, rx) = conn.open_bi().await.unwrap();
+            let mut rx = Lines::new(rx);
+            let hello = Hello {
+                version: wire::VERSION,
+                secret: None,
+            };
+            wire::write(&mut tx, &hello).await.unwrap();
+            wire::write(&mut tx, &about("evil")).await.unwrap();
+            wire::read::<Hello>(&mut rx).await.unwrap();
+            wire::read::<About>(&mut rx).await.unwrap();
+            (tx, rx)
+        })
+    }
+
+    fn send(&self, conn: &Connection, bytes: &[u8]) {
+        self.runtime.block_on(async {
+            let mut tx = conn.open_uni().await.unwrap();
+            // The other side may stop reading.
+            let _ = tx.write_all(bytes).await;
+            let _ = tx.finish();
+            let _ = tx.stopped().await;
+        });
+    }
+}
+
+fn about(name: &str) -> About {
+    About {
+        name: name.into(),
+        run: 1,
+        edition: 1,
+        addresses: vec![],
+        direct: vec![],
+        relay: None,
+        text: true,
+        images: true,
+    }
+}
+
+fn code_of(e: &ConnectionError) -> u64 {
+    match e {
+        ConnectionError::ApplicationClosed(c) => c.error_code.into_inner(),
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn strangers_learn_nothing() {
+    let (a, _b) = paired(&[1]);
+    let stranger = Stranger::new(SecretKey::from_bytes(&[1; 32]));
+    let hello = |version, secret| Hello { version, secret };
+    let ask = |h: &Hello| {
+        let conn = stranger.connect(&a, 1);
+        let (heard, end) = stranger.listen(&conn, Some(h));
+        assert!(heard.is_empty(), "{}", heard.len());
+        assert_eq!(code_of(&end), u64::from(wire::close::REFUSED));
+        let ConnectionError::ApplicationClosed(c) = end else {
+            unreachable!()
+        };
+        assert!(c.reason.is_empty());
+    };
+    ask(&hello(1, None));
+    ask(&hello(99, None));
+    // Also while a code is out.
+    let code = Code::parse(&a.code()).unwrap();
+    let mut wrong = code.secret;
+    wrong[15] ^= 1;
+    ask(&hello(1, None));
+    ask(&hello(99, Some(wrong)));
+    ask(&hello(1, Some(wrong)));
+    assert_eq!(a.status().peer.unwrap().name, "b");
+}
+
+#[test]
+fn silent_strangers_do_not_keep_others_out() {
+    let networks = Networks::default();
+    let a = Computer::new("a", &networks, &[1]);
+    let b = Computer::new("b", &networks, &[1]);
+    let code = a.code();
+    let stranger = Stranger::new(SecretKey::from_bytes(&[1; 32]));
+    // They say nothing, in the hope to be waited for.
+    let silent: Vec<_> = (0..20)
+        .filter_map(|_| {
+            let at = TransportAddr::Ip(a.place.at(1));
+            let addr = EndpointAddr::from_parts(a.key().public(), [at]);
+            let connect = stranger.endpoint.connect(addr, wire::ALPN);
+            stranger.runtime.block_on(connect).ok()
+        })
+        .collect();
+    assert!(silent.len() <= 8, "{}", silent.len());
+    let gone = |c: &Connection| c.close_reason().is_some();
+    until("sent away", || silent.iter().all(gone));
+    assert!(b.pair(&code) == Reply::Done);
+}
+
+#[test]
+fn another_version_is_explained_on_both_sides() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    let other = Stranger::new(b.key());
+    let conn = other.connect(&a, 1);
+    let hello = Hello {
+        version: wire::VERSION + 1,
+        secret: None,
+    };
+    let (_, end) = other.listen(&conn, Some(&hello));
+    assert_eq!(code_of(&end), u64::from(wire::close::VERSION));
+    let ConnectionError::ApplicationClosed(c) = end else {
+        unreachable!()
+    };
+    assert_eq!(c.reason, wire::VERSION.to_string().as_bytes());
+    until("explained", || {
+        a.status()
+            .trouble
+            .is_some_and(|t| t.contains("这台电脑上的 copyferry 需要更新"))
+    });
+}
+
+#[test]
+fn damaged_content_costs_nothing_but_itself() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    until("a is alone", || !a.connected());
+    let evil = Stranger::new(b.key());
+    let conn = evil.connect(&a, 1);
+    let _control = evil.enter(&conn);
+    until("a believes it", || a.connected());
+
+    let clip = |seq: u64, kind: &str, size: u64, body: &[u8]| {
+        let mut all =
+            format!(r#"{{"seq":{seq},"after":0,"kind":"{kind}","size":{size}}}"#).into_bytes();
+        all.push(b'\n');
+        all.extend(body);
+        evil.send(&conn, &all);
+    };
+    let Content::Image(real) = picture(100) else {
+        unreachable!()
+    };
+    // Claims 60000 x 60000 pixels.
+    let mut huge = real.png.clone();
+    huge[16..24].copy_from_slice(&[0, 0, 0xea, 0x60, 0, 0, 0xea, 0x60]);
+    clip(1, "text", 1 << 60, b"x");
+    clip(2, "text", 2 << 20, &vec![b'a'; 2 << 20]);
+    clip(3, "text", 0, b"");
+    clip(4, "text", 5, b"abc");
+    clip(5, "text", 3, b"abcdef");
+    clip(6, "text", 2, &[0xff, 0xfe]);
+    clip(7, "image", huge.len() as u64, &huge);
+    clip(8, "image", 9, b"no image!");
+    clip(9, "film", 1, b"x");
+    evil.send(&conn, b"no json\n");
+    evil.send(&conn, &vec![b'x'; 100_000]);
+    evil.send(&conn, b"");
+    settle();
+    assert!(a.received().is_empty());
+    clip(20, "text", 4, b"good");
+    until("still works", || a.received() == [text("good")]);
+    clip(20, "text", 5, b"twice");
+    clip(19, "text", 5, b"older");
+    settle();
+    assert_eq!(a.received().len(), 1);
+    assert_eq!(a.history(), 1);
+    assert!(conn.close_reason().is_none());
+}
+
+#[test]
+fn a_flood_of_messages_ends_only_that_connection() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    let evil = Stranger::new(b.key());
+    let conn = evil.connect(&a, 1);
+    let (mut tx, _rx) = evil.enter(&conn);
+    evil.runtime.block_on(async {
+        // Never reads the answers.
+        for _ in 0..20_000 {
+            if wire::write(&mut tx, &Message::Ping).await.is_none() {
+                break;
+            }
+        }
+        let _ = tx.write_all(&vec![b'x'; 100_000]).await;
+    });
+    until("ended", || conn.close_reason().is_some());
+    b.start();
+    until("the real one is back", || a.connected() && b.connected());
+}
+
+// Lines
+
+#[test]
+fn another_line_takes_over() {
+    let (a, b) = paired(&[1, 2]);
+    a.configure(|s| s.line = line(&b, 1));
+    until("as wished", || a.uses(&line(&b, 1)));
+    b.place.leave(1);
+    b.on().net.look_around();
+    until("the other", || a.uses(&line(&b, 2)));
+    a.copy_text("x");
+    until("arrives", || b.received().len() == 1);
+}
+
+#[test]
+fn the_wished_line_comes_back() {
+    let (a, b) = paired(&[1, 2]);
+    let wish = line(&b, 2);
+    a.configure(|s| s.line = wish.clone());
+    until("as wished", || a.uses(&wish));
+    assert_eq!(a.status().trouble, None);
+    let port = b.place.at(2).port();
+    b.place.leave(2);
+    b.on().net.look_around();
+    until("explained", || {
+        a.uses(&line(&b, 1)) && a.status().trouble.is_some_and(|t| t.contains("线路"))
+    });
+    b.place.join_at(2, port);
+    b.on().net.look_around();
+    until("back", || a.uses(&wish) && a.status().trouble.is_none());
+}
+
+#[test]
+fn the_network_card_is_a_line_too() {
+    let (a, b) = paired(&[CARD, 1]);
+    a.configure(|s| s.line = Line::Direct);
+    until("direct", || a.uses(&Line::Direct));
+    let active = a.status().active.unwrap();
+    assert!(!active.relayed && active.rtt_ms.is_some());
+    a.copy_text("x");
+    until("arrives", || b.received().len() == 1);
+}
+
+#[test]
+fn a_new_address_is_followed() {
+    let (a, b) = paired(&[1, 2]);
+    // Both sides learn about a third network through the others.
+    a.place.join(3);
+    b.place.join(3);
+    a.on().net.look_around();
+    b.on().net.look_around();
+    until("three", || a.lines().contains(&line(&b, 3)));
+    for network in [1, 2] {
+        b.place.leave(network);
+    }
+    b.on().net.look_around();
+    until("one", || a.lines() == [line(&b, 3)]);
+    let known = || a.on().service.inlet().peer().unwrap().addresses;
+    until("remembered", || known() == [b.place.at(3).to_string()]);
+}
+
+#[test]
+fn old_news_does_not_replace_newer() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    let other = Stranger::new(b.key());
+    let first = other.connect(&a, 1);
+    let mut control = other.enter(&first);
+    let news = About {
+        edition: 5,
+        addresses: vec!["127.0.0.1:5".parse().unwrap()],
+        ..about("new name")
+    };
+    other.runtime.block_on(async {
+        wire::write(&mut control.0, &Message::About(news)).await;
+    });
+    let name = || a.status().peer.unwrap().name;
+    until("news", || name() == "new name");
+    // Introduced itself on another line before that, but slowly.
+    let second = other.connect(&a, 1);
+    let _control = other.enter(&second);
+    settle();
+    assert_eq!(name(), "new name");
+}
+
+#[test]
+fn an_entered_address_is_tried() {
+    let (a, b) = paired(&[1]);
+    // Only b's side of the second network is known to a, by hand.
+    b.place.join(2);
+    a.place.join(2);
+    let address = b.place.at(2).to_string();
+    b.on().net.look_around();
+    a.on().net.look_around();
+    a.configure(|s| s.addresses = vec![address.clone()]);
+    until("two", || {
+        a.lines().contains(&Line::Address(address.clone()))
+    });
+}
+
+#[test]
+fn an_occupied_port_is_no_obstacle() {
+    let networks = Networks::default();
+    let place = Place::new(&networks, &[1]);
+    let _occupied = UdpSocket::bind(place.at(1)).unwrap();
+    let mut a = Computer {
+        name: "a",
+        dir: tempfile::tempdir().unwrap(),
+        place,
+        running: None,
+    };
+    a.start();
+    let b = Computer::new("b", &networks, &[1]);
+    let code = a.code();
+    let port = Code::parse(&code).unwrap().addresses[0].port();
+    assert_ne!(port, a.place.at(1).port());
+    networks.lock().unwrap().insert(port, 1);
+    assert!(b.pair(&code) == Reply::Done);
+}
+
+#[test]
+fn without_a_network_there_is_a_reason_and_later_a_connection() {
+    let networks = Networks::default();
+    let a = Computer::new("a", &networks, &[]);
+    let b = Computer::new("b", &networks, &[1]);
+    assert!(error(&a.link(LinkRequest::PairCode)).contains("网络"));
+    assert!(error(&a.pair(&b.code())).contains("网络"));
+    a.copy_text("x");
+    until("recorded", || a.history() == 1);
+    // Nobody reports it here.
+    a.place.join(1);
+    let code = b.code();
+    until("online", || a.pair(&code) == Reply::Done);
+}
+
+#[test]
+fn a_damaged_key_stops_only_the_channel() {
+    let networks = Networks::default();
+    let mut a = Computer::new("a", &networks, &[1]);
+    a.stop();
+    std::fs::write(a.dir.path().join("device.key"), "short").unwrap();
+    a.start();
+    until("explained", || {
+        a.status().trouble.is_some_and(|t| t.contains("device.key"))
+    });
+    assert!(error(&a.link(LinkRequest::PairCode)).contains("device.key"));
+    a.copy_text("x");
+    until("recorded", || a.history() == 1);
+}
+
+// Clipboard
+
+#[test]
+fn copies_arrive_and_do_not_come_back() {
+    let (a, b) = paired(&[1]);
+    let big = text(&"汉字 abc\n".repeat(1_048_576 / 11));
+    for content in [text("hello"), picture(300), big] {
+        let (before_a, before_b) = (a.received().len(), b.received().len());
+        a.copy(&content);
+        until("arrives", || b.received().len() == before_b + 1);
+        assert!(b.received().last() == Some(&content));
+        // The clipboard of b reports what was written.
+        b.copy(&content);
+        settle();
+        assert_eq!(a.received().len(), before_a);
+        assert_eq!(b.received().len(), before_b + 1);
+    }
+    let Reply::Entries(entries) = b.on().service.handle(Request::List { limit: 9 }) else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|e| e.source == "a"));
+}
+
+#[test]
+fn choosing_from_the_history_is_a_copy() {
+    let (a, b) = paired(&[1]);
+    a.copy_text("one");
+    a.copy_text("two");
+    until("both", || {
+        b.received().last() == Some(&text("two")) && a.history() == 2
+    });
+    let Reply::Entries(entries) = a.on().service.handle(Request::List { limit: 9 }) else {
+        panic!()
+    };
+    let before = b.received().len();
+    let reply = a.on().service.handle(Request::Copy { id: entries[1].id });
+    assert!(reply == Reply::Done);
+    until("arrives", || b.received().len() == before + 1);
+    assert_eq!(b.received().last(), Some(&text("one")));
+}
+
+#[test]
+fn copying_on_both_sides_at_once_changes_neither() {
+    let (a, b) = paired(&[1]);
+    for i in 0..30 {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for c in [&a, &b] {
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    c.copy_text(&format!("{} {i}", c.name));
+                });
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        // Truly at once, each keeps its own. One after the other, both have
+        // the later one. Never the wrong way round.
+        let have = (a.latest(), b.latest());
+        let (x, y) = (format!("a {i}"), format!("b {i}"));
+        assert!(have == (x, y.clone()) || have.0 == have.1, "{have:?}");
+    }
+}
+
+#[test]
+fn after_many_quick_copies_both_have_the_last() {
+    let (a, b) = paired(&[1, 2]);
+    for i in 0..50 {
+        a.copy_text(&format!("copy {i}"));
+    }
+    until("last", || b.received().last() == Some(&text("copy 49")));
+    settle();
+    assert_eq!(b.received().last(), Some(&text("copy 49")));
+    assert!(a.received().is_empty());
+}
+
+#[test]
+fn a_line_that_breaks_during_a_transfer_loses_nothing() {
+    for content in [text(&"x".repeat(1_000_000)), picture(1500)] {
+        for wait in [0, 5, 20] {
+            let (a, b) = paired(&[1, 2]);
+            a.configure(|s| s.line = line(&b, 1));
+            until("as wished", || a.uses(&line(&b, 1)));
+            a.copy(&content);
+            std::thread::sleep(Duration::from_millis(wait));
+            b.place.leave(1);
+            b.on().net.look_around();
+            until("arrives", || b.received().len() == 1);
+            settle();
+            assert_eq!(b.received().len(), 1, "only once");
+        }
+    }
+}
+
+#[test]
+fn a_copy_during_a_short_interruption_is_not_lost() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    until("alone", || !a.connected());
+    a.copy_text("meanwhile");
+    b.start();
+    until("arrives", || b.received() == [text("meanwhile")]);
+}
+
+#[test]
+fn text_and_images_can_be_switched_off_on_either_side() {
+    let (a, b) = paired(&[1]);
+    b.configure(|s| s.images = false);
+    settle();
+    a.copy(&picture(50));
+    a.copy_text("one");
+    until("text", || b.received() == [text("one")]);
+    b.copy(&picture(60));
+    b.copy_text("two");
+    until("text", || a.received() == [text("two")]);
+    b.configure(|s| {
+        s.images = true;
+        s.text = false;
+    });
+    settle();
+    a.copy_text("three");
+    settle();
+    a.copy(&picture(70));
+    until("image", || b.received().len() == 2);
+    assert_eq!(b.received()[1], picture(70));
+}
+
+#[test]
+fn while_paused_nothing_leaves_and_nothing_enters() {
+    let (a, b) = paired(&[1]);
+    let pause = Request::Pause { minutes: None };
+    assert!(b.on().service.handle(pause) == Reply::Done);
+    b.copy_text("private");
+    a.copy_text("one");
+    settle();
+    assert!(a.received().is_empty() && b.received().is_empty());
+    assert!(b.on().service.handle(Request::Resume) == Reply::Done);
+    a.copy_text("two");
+    until("arrives", || b.received() == [text("two")]);
+    b.copy_text("three");
+    until("arrives", || a.received() == [text("three")]);
+}
+
+#[test]
+fn nothing_secret_is_printed() {
+    let networks = Networks::default();
+    let a = Computer::new("a", &networks, &[1]);
+    let code = a.code();
+    let secret = Code::parse(&code).unwrap().secret;
+    let shown = format!(
+        "{:?} {:?}",
+        a.status(),
+        LinkRequest::Pair { code: code.clone() }
+    );
+    assert!(!shown.contains(&code[20..60]) && !shown.contains(&format!("{secret:?}")));
+    assert!(Path::new(a.dir.path()).join("device.key").exists());
+}

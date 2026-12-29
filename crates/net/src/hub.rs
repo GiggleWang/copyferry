@@ -1,0 +1,1101 @@
+//! Keeps the sessions with the other computer and picks the one to use.
+//! Everything here runs on one thread, one event after the other.
+
+use std::collections::HashMap;
+use std::future::pending;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use copyferry_core::content::Kind;
+use copyferry_core::link::{
+    ActiveLine, Inlet, Line, LinkRequest, LinkSettings, LinkStatus, Peer, PublicServer,
+};
+use copyferry_core::protocol::Reply;
+use iroh::endpoint::{Connection, Endpoint};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
+use n0_watcher::Watcher as _;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep_until, timeout};
+
+use crate::choose::{Candidate, Chooser};
+use crate::clips::{self, Copy, Desk};
+use crate::code::{Code, Secret};
+use crate::ground::{self, Ground, Reach, Surroundings, label};
+use crate::interfaces::is_tailscale;
+use crate::session::{self, Beat, Failure, Gate, Offer, Pulse, Session, end};
+use crate::wire::{self, About, Message, close};
+use crate::{Options, lock};
+
+/// Connections from outside that have not introduced themselves yet.
+const MAX_NEWCOMERS: usize = 8;
+const MAX_SESSIONS: usize = 16;
+/// Answers that wait to be sent. A partner that lets them pile up is lost.
+const MAX_REPLIES: usize = 64;
+/// How long a copy waits for a connection, such as after waking up.
+const WAIT_FOR_LINE: Duration = Duration::from_secs(10);
+/// How long a copy may take altogether.
+const WAIT_FOR_ANSWER: Duration = Duration::from_secs(120);
+/// A connection may be replaced by a double at any time, which costs a try.
+const MAX_TRIES: u32 = 5;
+const JOIN: Duration = Duration::from_secs(15);
+/// For the public server, before a pairing code is made without it.
+const ONLINE: Duration = Duration::from_secs(4);
+const GOODBYE: Duration = Duration::from_millis(800);
+
+pub struct Pace {
+    /// How often a quiet line is checked.
+    pub ping: Duration,
+    /// How long the other side may take to answer.
+    pub patience: Duration,
+    /// Milliseconds between attempts to connect. The last one repeats.
+    pub retries: &'static [u64],
+    /// How long the wished line may be missing before that is mentioned.
+    pub wish: Duration,
+    /// How often to look for a change of the network that nobody reported.
+    pub look: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            ping: Duration::from_secs(5),
+            patience: Duration::from_secs(3),
+            retries: &[1000, 2000, 5000, 10_000, 30_000],
+            wish: Duration::from_secs(5),
+            look: Duration::from_secs(60),
+        }
+    }
+}
+
+pub enum Command {
+    Request(LinkRequest, Sender<Reply>),
+    #[cfg(test)]
+    LookAround,
+    #[cfg(test)]
+    AgeOffer(Sender<()>),
+    Stop,
+}
+
+enum Event {
+    /// A connection from outside or, with a ground, the end of a dial.
+    Arrived(Ground, EndpointId, Result<Box<Session>, Failure>, bool),
+    Said(u64, Message),
+    Ended(u64, Option<u32>),
+    /// The addresses of an endpoint, or those of this computer.
+    Moved,
+}
+
+/// An open endpoint.
+struct Post {
+    ground: Ground,
+    endpoint: Endpoint,
+    reach: Reach,
+    tasks: Vec<JoinHandle<()>>,
+    dialling: bool,
+    attempts: usize,
+    next: Instant,
+}
+
+struct Live {
+    id: u64,
+    ground: Ground,
+    line: Line,
+    conn: Connection,
+    /// The start of the program at the other end.
+    run: u64,
+    replies: mpsc::Sender<Message>,
+    pulse: Pulse,
+}
+
+/// Entering a code of the other computer.
+struct Joining {
+    code: Code,
+    reply: Sender<Reply>,
+    until: Instant,
+    waiting_for: usize,
+    refused: bool,
+}
+
+struct Outgoing {
+    copy: Copy,
+    since: Instant,
+    tries: u32,
+    /// The session it is on, and what stops it.
+    on: Option<(u64, oneshot::Sender<()>)>,
+}
+
+pub struct Hub {
+    key: SecretKey,
+    inlet: Inlet,
+    surroundings: Box<dyn Surroundings>,
+    public: bool,
+    pace: Pace,
+    status: Arc<Mutex<LinkStatus>>,
+    desk: Arc<Desk>,
+    gate: Arc<Mutex<Gate>>,
+    accepts: Arc<Mutex<(bool, bool)>>,
+    newcomers: Arc<Semaphore>,
+    events: mpsc::Sender<Event>,
+    posts: Vec<Post>,
+    /// Oldest first.
+    live: Vec<Live>,
+    next_id: u64,
+    active: Option<u64>,
+    chooser: Chooser,
+    peer: Option<Peer>,
+    /// What it said about itself last.
+    theirs: Option<About>,
+    settings: LinkSettings,
+    joining: Option<Joining>,
+    outgoing: Option<Outgoing>,
+    /// Why an endpoint could not be opened.
+    blocked: Option<String>,
+    /// What the other computer said when it turned us away.
+    turned_away: Option<String>,
+    /// Since when the wished line is missing.
+    missing: Option<Instant>,
+    looked: Instant,
+}
+
+pub fn nobody() -> About {
+    About {
+        name: String::new(),
+        run: rand::random(),
+        edition: 0,
+        addresses: vec![],
+        direct: vec![],
+        relay: None,
+        text: true,
+        images: true,
+    }
+}
+
+fn id_of(peer: &Peer) -> Option<EndpointId> {
+    peer.id.parse().ok()
+}
+
+fn parsed(addresses: &[String]) -> Vec<SocketAddr> {
+    addresses.iter().filter_map(|a| a.parse().ok()).collect()
+}
+
+fn is_card(ground: &Ground) -> bool {
+    matches!(ground, Ground::Card { .. })
+}
+
+impl Hub {
+    pub fn new(
+        key: SecretKey,
+        inlet: Inlet,
+        options: Options,
+        status: Arc<Mutex<LinkStatus>>,
+        desk: Arc<Desk>,
+    ) -> Self {
+        let peer = inlet.peer().filter(|p| id_of(p).is_some());
+        let settings = inlet.settings();
+        let about = About {
+            name: options.name,
+            text: settings.text,
+            images: settings.images,
+            ..nobody()
+        };
+        let gate = Gate {
+            peer: peer.as_ref().and_then(id_of),
+            offer: None,
+            about,
+        };
+        Self {
+            key,
+            inlet,
+            surroundings: options.surroundings,
+            public: options.public,
+            pace: options.pace,
+            status,
+            desk,
+            gate: Arc::new(Mutex::new(gate)),
+            accepts: Arc::new(Mutex::new((settings.text, settings.images))),
+            newcomers: Arc::new(Semaphore::new(MAX_NEWCOMERS)),
+            // Replaced when it runs.
+            events: mpsc::channel(1).0,
+            posts: vec![],
+            live: vec![],
+            next_id: 0,
+            active: None,
+            chooser: Chooser::default(),
+            peer,
+            theirs: None,
+            settings,
+            joining: None,
+            outgoing: None,
+            blocked: None,
+            turned_away: None,
+            missing: None,
+            looked: Instant::now(),
+        }
+    }
+
+    pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        let (events, mut inbox) = mpsc::channel(64);
+        self.events = events;
+        let monitor = netwatch::netmon::Monitor::new().await.ok();
+        let mut network = monitor.as_ref().map(|m| m.interface_state());
+        self.look_around().await;
+        let desk = self.desk.clone();
+        loop {
+            self.review();
+            let wake = self.act();
+            tokio::select! {
+                command = commands.recv() => match command {
+                    None | Some(Command::Stop) => break,
+                    Some(Command::Request(request, reply)) => self.answer(request, reply).await,
+                    #[cfg(test)]
+                    Some(Command::LookAround) => self.look_around().await,
+                    #[cfg(test)]
+                    Some(Command::AgeOffer(done)) => {
+                        if let Some(offer) = &mut lock(&self.gate).offer {
+                            offer.age();
+                        }
+                        let _ = done.send(());
+                    }
+                },
+                event = inbox.recv() => match event {
+                    Some(Event::Moved) => self.introduce_again(),
+                    Some(event) => self.hear(event),
+                    None => break,
+                },
+                () = desk.fresh.notified() => self.pick_up(),
+                () = async {
+                    let changed = match &mut network {
+                        Some(network) => network.updated().await.is_ok(),
+                        None => pending().await,
+                    };
+                    if !changed {
+                        pending::<()>().await;
+                    }
+                } => self.look_around().await,
+                () = sleep_until(wake.into()) => {}
+            }
+            if self.looked.elapsed() >= self.pace.look {
+                self.looked = Instant::now();
+                let grounds = self.surroundings.grounds();
+                let same = grounds.len() == self.posts.len()
+                    && self.posts.iter().all(|p| grounds.contains(&p.ground));
+                if !same {
+                    self.look_around().await;
+                }
+            }
+        }
+        self.leave().await;
+    }
+
+    async fn leave(mut self) {
+        for l in &self.live {
+            end(&l.conn, close::LEAVING, b"");
+        }
+        for post in std::mem::take(&mut self.posts) {
+            post.tasks.iter().for_each(JoinHandle::abort);
+            let _ = timeout(GOODBYE, post.endpoint.close()).await;
+        }
+    }
+
+    // Endpoints
+
+    fn reach(&self, ground: &Ground) -> Reach {
+        if self.public && is_card(ground) {
+            Reach::Public(self.settings.public_server.clone())
+        } else {
+            Reach::Given
+        }
+    }
+
+    /// Opens and closes endpoints until they match what this computer is
+    /// connected to now, and tries everything again.
+    async fn look_around(&mut self) {
+        self.looked = Instant::now();
+        let grounds = self.surroundings.grounds();
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.posts)
+            .into_iter()
+            .partition(|p| grounds.contains(&p.ground) && p.reach == self.reach(&p.ground));
+        self.posts = keep;
+        for post in gone {
+            self.live.retain(|l| {
+                let stays = l.ground != post.ground;
+                if !stays {
+                    end(&l.conn, close::LEAVING, b"");
+                }
+                stays
+            });
+            post.tasks.iter().for_each(JoinHandle::abort);
+            // The next one may need the same port.
+            let _ = timeout(GOODBYE, post.endpoint.close()).await;
+        }
+        self.blocked = None;
+        for ground in grounds {
+            if self.posts.iter().any(|p| p.ground == ground) {
+                continue;
+            }
+            let reach = self.reach(&ground);
+            match ground::open(&ground, &self.key, &reach).await {
+                Ok(endpoint) => {
+                    let post = self.man(ground, endpoint, reach);
+                    self.posts.push(post);
+                }
+                Err(e) => self.blocked = Some(format!("有一条线路无法使用：{e}")),
+            }
+        }
+        let now = Instant::now();
+        for post in &mut self.posts {
+            post.attempts = 0;
+            post.next = now;
+        }
+        for l in &mut self.live {
+            l.pulse.ask(now);
+            let _ = l.replies.try_send(Message::Ping);
+        }
+        self.introduce_again();
+    }
+
+    fn man(&self, ground: Ground, endpoint: Endpoint, reach: Reach) -> Post {
+        let (events, gate) = (self.events.clone(), self.gate.clone());
+        let (newcomers, at, door) = (self.newcomers.clone(), ground.clone(), endpoint.clone());
+        let accept = tokio::spawn(async move {
+            while let Some(incoming) = door.accept().await {
+                let Ok(place) = newcomers.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                let (events, gate, at) = (events.clone(), gate.clone(), at.clone());
+                tokio::spawn(async move {
+                    let result = session::receive(incoming, gate).await;
+                    drop(place);
+                    if let Some((id, result)) = result {
+                        let result = result.map(Box::new);
+                        let _ = events.send(Event::Arrived(at, id, result, false)).await;
+                    }
+                });
+            }
+        });
+        let events = self.events.clone();
+        let mut addresses = endpoint.watch_addr();
+        let watch = tokio::spawn(async move {
+            while addresses.updated().await.is_ok() {
+                if events.send(Event::Moved).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Post {
+            ground,
+            endpoint,
+            reach,
+            tasks: vec![accept, watch],
+            dialling: false,
+            attempts: 0,
+            next: Instant::now(),
+        }
+    }
+
+    /// Tells the other computer when something about this one has changed.
+    fn introduce_again(&mut self) {
+        let (mut addresses, mut direct, mut relay) = (vec![], vec![], None);
+        for post in &self.posts {
+            let (at, server) = ground::reachable_at(&post.endpoint);
+            if is_card(&post.ground) {
+                direct = at;
+                relay = server;
+            } else {
+                addresses.extend(at);
+            }
+        }
+        *lock(&self.accepts) = (self.settings.text, self.settings.images);
+        let about = {
+            let mut gate = lock(&self.gate);
+            let about = About {
+                addresses,
+                direct,
+                relay,
+                text: self.settings.text,
+                images: self.settings.images,
+                ..gate.about.clone()
+            };
+            if about == gate.about {
+                return;
+            }
+            gate.about = About {
+                edition: about.edition + 1,
+                ..about
+            };
+            gate.about.clone()
+        };
+        for l in &self.live {
+            let _ = l.replies.try_send(Message::About(about.clone()));
+        }
+    }
+
+    // Connecting
+
+    fn targets(&self, post: &Post, code: Option<&Code>) -> Option<EndpointAddr> {
+        let (id, inside, direct, relay) = match (code, &self.peer) {
+            (Some(c), _) => (c.id, c.addresses.clone(), c.direct.clone(), c.relay.clone()),
+            (None, Some(p)) => (
+                id_of(p)?,
+                parsed(&p.addresses),
+                parsed(&p.direct),
+                p.relay.as_ref().and_then(|r| r.parse::<RelayUrl>().ok()),
+            ),
+            (None, None) => return None,
+        };
+        let mut given = inside;
+        if code.is_none() {
+            let entered = self.settings.addresses.iter();
+            given.extend(entered.flat_map(|a| ground::entered(a)));
+        }
+        given.retain(|a| self.surroundings.towards(*a).as_ref() == Some(&post.ground));
+        let mut all: Vec<_> = given.into_iter().map(TransportAddr::Ip).collect();
+        let public = post.reach.is_public();
+        if is_card(&post.ground) {
+            all.extend(direct.into_iter().map(TransportAddr::Ip));
+            all.extend(relay.filter(|_| public).map(TransportAddr::Relay));
+        }
+        // A public directory knows more than we do.
+        let findable = post.reach == Reach::Public(PublicServer::Default);
+        (!all.is_empty() || findable).then(|| EndpointAddr::from_parts(id, all))
+    }
+
+    fn dial(&self, post: &Post, to: EndpointAddr, secret: Option<Secret>) {
+        let (events, ground) = (self.events.clone(), post.ground.clone());
+        let about = lock(&self.gate).about.clone();
+        let endpoint = post.endpoint.clone();
+        tokio::spawn(async move {
+            let id = to.id;
+            let result = session::dial(endpoint, to, secret, about).await;
+            let result = result.map(Box::new);
+            let _ = events.send(Event::Arrived(ground, id, result, true)).await;
+        });
+    }
+
+    /// Does what is due and returns when to look again.
+    fn act(&mut self) -> Instant {
+        let now = Instant::now();
+        let mut wake = self.looked + self.pace.look;
+
+        let mut lost = vec![];
+        for l in &mut self.live {
+            match l.pulse.check(now, self.pace.ping, self.pace.patience) {
+                Beat::Dead => lost.push(l.id),
+                Beat::Later(at) => wake = wake.min(at),
+                Beat::Ask => {
+                    if l.replies.try_send(Message::Ping).is_err() {
+                        lost.push(l.id);
+                    }
+                    wake = wake.min(now + self.pace.patience);
+                }
+            }
+        }
+        for id in lost {
+            self.drop_session(id, close::SILENT);
+            wake = now;
+        }
+
+        for i in 0..self.posts.len() {
+            let post = &self.posts[i];
+            let connected = self.live.iter().any(|l| l.ground == post.ground);
+            if post.dialling || connected || self.joining.is_some() || self.peer.is_none() {
+                continue;
+            }
+            if now < post.next {
+                wake = wake.min(post.next);
+                continue;
+            }
+            let to = self.targets(post, None);
+            if let Some(to) = &to {
+                self.dial(post, to.clone(), None);
+            }
+            let steps = self.pace.retries;
+            let post = &mut self.posts[i];
+            post.dialling = to.is_some();
+            let pause = steps[post.attempts.min(steps.len() - 1)];
+            post.attempts += 1;
+            post.next = now + Duration::from_millis(pause);
+            wake = wake.min(post.next);
+        }
+
+        if let Some(j) = &self.joining {
+            if now >= j.until || j.waiting_for == 0 {
+                self.give_up_joining();
+            } else {
+                wake = wake.min(j.until);
+            }
+        }
+        if let Some(at) = self.missing {
+            let mention = at + self.pace.wish;
+            if now < mention {
+                wake = wake.min(mention);
+            }
+        }
+        self.forward(now).map_or(wake, |at| wake.min(at))
+    }
+
+    fn give_up_joining(&mut self) {
+        if let Some(j) = self.joining.take() {
+            let why = if j.refused {
+                "配对码已失效，请在另一台电脑上重新生成"
+            } else {
+                "连不上另一台电脑。请确认它已开机、联网，并且 copyferry 正在运行，然后重试"
+            };
+            let _ = j.reply.send(Reply::Error(why.into()));
+        }
+    }
+
+    fn hear(&mut self, event: Event) {
+        match event {
+            Event::Arrived(ground, id, result, dialled) => {
+                if dialled {
+                    self.end_of_dial(&ground, id, result.as_ref().err().copied());
+                }
+                match result {
+                    Ok(session) => self.welcome(ground, id, *session, dialled),
+                    Err(failure) => self.explain(id, failure),
+                }
+            }
+            Event::Said(id, message) => self.listen(id, message),
+            Event::Ended(id, code) => {
+                let known = self.live.iter().any(|l| l.id == id);
+                self.forget_session(id);
+                if known && code == Some(close::UNPAIRED) {
+                    let _ = self.set_peer(None);
+                    self.turned_away = Some("对方取消了配对".into());
+                }
+            }
+            Event::Moved => {}
+        }
+    }
+
+    fn end_of_dial(&mut self, ground: &Ground, id: EndpointId, failure: Option<Failure>) {
+        if let Some(j) = &mut self.joining
+            && j.code.id == id
+        {
+            j.waiting_for = j.waiting_for.saturating_sub(1);
+            j.refused |= failure == Some(Failure::Refused);
+            return;
+        }
+        if let Some(post) = self.posts.iter_mut().find(|p| p.ground == *ground) {
+            post.dialling = false;
+        }
+    }
+
+    fn explain(&mut self, id: EndpointId, failure: Failure) {
+        let ours = self.peer.as_ref().and_then(id_of) == Some(id);
+        match failure {
+            Failure::Lost => {}
+            Failure::Refused if ours && self.live.is_empty() => {
+                self.turned_away = Some("对方没有与这台电脑配对，请重新配对".into());
+            }
+            Failure::Refused => {}
+            Failure::Version(theirs) => {
+                let which = if theirs > wire::VERSION {
+                    "这台"
+                } else {
+                    "另一台"
+                };
+                let why = format!("两边版本不同，{which}电脑上的 copyferry 需要更新");
+                if let Some(j) = self.joining.take_if(|j| j.code.id == id) {
+                    let _ = j.reply.send(Reply::Error(why.clone()));
+                }
+                self.turned_away = Some(why);
+            }
+        }
+    }
+
+    fn welcome(&mut self, ground: Ground, id: EndpointId, s: Session, dialled: bool) {
+        let joined = dialled && self.joining.as_ref().is_some_and(|j| j.code.id == id);
+        let known = self.peer.as_ref().and_then(id_of) == Some(id);
+        // Things may have changed while it introduced itself.
+        let in_place = self.posts.iter().any(|p| p.ground == ground);
+        if !(known || joined || s.joins) || !in_place {
+            end(&s.conn, close::REFUSED, b"");
+            return;
+        }
+        if joined || s.joins {
+            let saved = self.set_peer(Some(peer_of(id, &s.about)));
+            if joined && let Some(j) = self.joining.take() {
+                let _ = j.reply.send(match &saved {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Error(format!("未能保存配对：{e}")),
+                });
+            }
+            if saved.is_err() {
+                end(&s.conn, close::LEAVING, b"");
+                return;
+            }
+        }
+        self.turned_away = None;
+        // Sessions with the program before its restart are dead.
+        let before: Vec<_> = (self.live.iter())
+            .filter(|l| l.run != s.about.run)
+            .map(|l| l.id)
+            .collect();
+        for old in before {
+            self.drop_session(old, close::REPLACED);
+        }
+        // Both sides dial, so there may be two. One side decides, or each
+        // could end the one that the other keeps.
+        if *self.key.public().as_bytes() < *id.as_bytes() {
+            let double = |l: &&Live| l.ground == ground;
+            if let Some(old) = self.live.iter().find(double).map(|l| l.id) {
+                self.drop_session(old, close::REPLACED);
+            }
+        }
+        if self.live.len() >= MAX_SESSIONS {
+            self.drop_session(self.live[0].id, close::REPLACED);
+        }
+        self.desk.meet(s.about.run);
+        let theirs = s.about.clone();
+        let live = self.attend(ground, s);
+        // Something may have changed since the introduction began.
+        let about = lock(&self.gate).about.clone();
+        let _ = live.replies.try_send(Message::About(about));
+        self.live.push(live);
+        self.learn(theirs);
+    }
+
+    /// Starts everything that a session needs.
+    fn attend(&mut self, ground: Ground, s: Session) -> Live {
+        self.next_id += 1;
+        let id = self.next_id;
+        let (replies, mut to_send) = mpsc::channel::<Message>(MAX_REPLIES);
+        let mut tx = s.tx;
+        tokio::spawn(async move {
+            while let Some(message) = to_send.recv().await {
+                if wire::write(&mut tx, &message).await.is_none() {
+                    return;
+                }
+            }
+        });
+        let (events, conn, mut rx) = (self.events.clone(), s.conn.clone(), s.rx);
+        tokio::spawn(async move {
+            while let Some(message) = wire::read(&mut rx).await {
+                if events.send(Event::Said(id, message)).await.is_err() {
+                    return;
+                }
+            }
+            let reason = conn.close_reason();
+            if reason.is_none() {
+                // Nothing that follows would make sense.
+                end(&conn, close::LEAVING, b"");
+            }
+            let code = reason.as_ref().and_then(session::code_of);
+            let _ = events.send(Event::Ended(id, code)).await;
+        });
+        tokio::spawn(clips::receive(
+            s.conn.clone(),
+            s.about.name.clone(),
+            self.desk.clone(),
+            self.inlet.clone(),
+            self.accepts.clone(),
+            replies.clone(),
+        ));
+        Live {
+            id,
+            line: line_of(&ground, &s.conn),
+            ground,
+            conn: s.conn,
+            run: s.about.run,
+            replies,
+            pulse: Pulse::new(Instant::now()),
+        }
+    }
+
+    fn listen(&mut self, id: u64, message: Message) {
+        let Some(l) = self.live.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        l.pulse.heard(Instant::now());
+        match message {
+            Message::Ping => {
+                // It asks without listening.
+                if l.replies.try_send(Message::Pong).is_err() {
+                    self.drop_session(id, close::SILENT);
+                }
+            }
+            Message::Pong | Message::Unknown => {}
+            Message::Got { seq } => {
+                self.outgoing.take_if(|o| o.copy.seq == seq);
+            }
+            Message::About(about) => {
+                let run = l.run;
+                self.learn(About { run, ..about }.tidy());
+            }
+        }
+    }
+
+    fn drop_session(&mut self, id: u64, code: u32) {
+        if let Some(l) = self.live.iter().find(|l| l.id == id) {
+            end(&l.conn, code, b"");
+        }
+        self.forget_session(id);
+    }
+
+    fn forget_session(&mut self, id: u64) {
+        let Some(at) = self.live.iter().position(|l| l.id == id) else {
+            return;
+        };
+        let gone = self.live.remove(at);
+        if let Some(post) = self.posts.iter_mut().find(|p| p.ground == gone.ground) {
+            post.attempts = 0;
+            post.next = Instant::now();
+        }
+    }
+
+    // The other computer
+
+    /// Notes what the other computer says about itself, unless it has said
+    /// something newer, and keeps where it is for the next start.
+    fn learn(&mut self, about: About) {
+        let newer = |a: &About| a.run == about.run && a.edition > about.edition;
+        if self.theirs.as_ref().is_some_and(newer) {
+            return;
+        }
+        self.theirs = Some(about.clone());
+        let Some(id) = self.peer.as_ref().and_then(id_of) else {
+            return;
+        };
+        let peer = peer_of(id, &about);
+        if self.peer.as_ref() == Some(&peer) {
+            return;
+        }
+        // Not worth ending the connection if it cannot be saved.
+        let _ = self.inlet.set_peer(Some(peer.clone()));
+        self.peer = Some(peer);
+        // There may be new ways.
+        let now = Instant::now();
+        for post in &mut self.posts {
+            post.attempts = 0;
+            post.next = now;
+        }
+    }
+
+    fn set_peer(&mut self, peer: Option<Peer>) -> copyferry_core::Result<()> {
+        let same = |a: &Option<Peer>, b: &Option<Peer>| {
+            a.as_ref().map(|p| &p.id) == b.as_ref().map(|p| &p.id)
+        };
+        self.inlet.set_peer(peer.clone())?;
+        if !same(&self.peer, &peer) {
+            for id in self.live.iter().map(|l| l.id).collect::<Vec<_>>() {
+                self.drop_session(id, close::UNPAIRED);
+            }
+            self.give_up_copy();
+            self.theirs = None;
+        }
+        lock(&self.gate).peer = peer.as_ref().and_then(id_of);
+        self.peer = peer;
+        for post in &mut self.posts {
+            post.attempts = 0;
+            post.next = Instant::now();
+        }
+        Ok(())
+    }
+
+    async fn answer(&mut self, request: LinkRequest, reply: Sender<Reply>) {
+        let now = match request {
+            LinkRequest::PairCode => self.offer().await,
+            LinkRequest::Pair { code } => match self.join(&code, &reply) {
+                Ok(()) => return,
+                Err(e) => Reply::Error(e),
+            },
+            LinkRequest::Unpair => {
+                lock(&self.gate).offer = None;
+                self.turned_away = None;
+                match self.set_peer(None) {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Error(format!("未能取消配对：{e}")),
+                }
+            }
+            LinkRequest::Configure(settings) => {
+                self.settings = settings;
+                self.missing = None;
+                self.look_around().await;
+                Reply::Done
+            }
+        };
+        let _ = reply.send(now);
+    }
+
+    async fn offer(&mut self) -> Reply {
+        if self.posts.is_empty() {
+            return Reply::Error("没有可用的网络，请先连接网络".into());
+        }
+        if let Some(post) = self.posts.iter().find(|p| p.reach.is_public()) {
+            let _ = timeout(ONLINE, post.endpoint.online()).await;
+        }
+        self.introduce_again();
+        let secret: Secret = rand::random();
+        let mut gate = lock(&self.gate);
+        gate.offer = Some(Offer::new(secret, Instant::now()));
+        let code = Code {
+            id: self.key.public(),
+            secret,
+            addresses: gate.about.addresses.clone(),
+            direct: gate.about.direct.clone(),
+            relay: gate.about.relay.clone(),
+        };
+        Reply::Text(code.to_text())
+    }
+
+    fn join(&mut self, code: &str, reply: &Sender<Reply>) -> Result<(), String> {
+        let code = Code::parse(code).map_err(|e| e.to_string())?;
+        if code.id == self.key.public() {
+            return Err("这是这台电脑自己的配对码，请在另一台电脑上使用".into());
+        }
+        if self.joining.is_some() {
+            return Err("正在配对，请稍候".into());
+        }
+        let ways = self.posts.iter();
+        let ways: Vec<_> = ways
+            .filter_map(|p| Some((p, self.targets(p, Some(&code))?)))
+            .collect();
+        if ways.is_empty() {
+            return Err("没有可用的网络能连到另一台电脑".into());
+        }
+        let waiting_for = ways.len();
+        for (post, to) in ways {
+            self.dial(post, to, Some(code.secret));
+        }
+        self.joining = Some(Joining {
+            code,
+            reply: reply.clone(),
+            until: Instant::now() + JOIN,
+            waiting_for,
+            refused: false,
+        });
+        Ok(())
+    }
+
+    // Copies
+
+    fn pick_up(&mut self) {
+        let Some(copy) = self.desk.take() else {
+            return;
+        };
+        self.outgoing = Some(Outgoing {
+            copy,
+            since: Instant::now(),
+            tries: 0,
+            on: None,
+        });
+        if self.peer.is_none() {
+            self.give_up_copy();
+        }
+    }
+
+    fn give_up_copy(&mut self) {
+        if let Some(o) = self.outgoing.take() {
+            self.desk.forget(o.copy.seq);
+        }
+    }
+
+    /// Sends the latest copy, again if its line broke. Returns when to look
+    /// again.
+    fn forward(&mut self, now: Instant) -> Option<Instant> {
+        let o = self.outgoing.as_mut()?;
+        let on_its_way = o.on.as_ref().map(|(on, _)| *on);
+        let gone = |id| self.live.iter().all(|l| l.id != id);
+        if on_its_way.is_some_and(gone) {
+            o.on = None;
+        }
+        let deadline = match o.on {
+            Some(_) => o.since + WAIT_FOR_ANSWER,
+            None => o.since + WAIT_FOR_LINE,
+        };
+        if now >= deadline || (o.on.is_none() && o.tries >= MAX_TRIES) {
+            self.give_up_copy();
+            return None;
+        }
+        if o.on.is_some() {
+            return Some(deadline);
+        }
+        let Some(l) = self.live.iter_mut().find(|l| Some(l.id) == self.active) else {
+            return Some(deadline);
+        };
+        let wanted = match o.copy.content.kind() {
+            Kind::Text => self.theirs.as_ref().is_none_or(|t| t.text) && self.settings.text,
+            Kind::Image => self.theirs.as_ref().is_none_or(|t| t.images) && self.settings.images,
+        };
+        if !wanted {
+            self.give_up_copy();
+            return None;
+        }
+        let (stop, stopped) = oneshot::channel();
+        tokio::spawn(clips::send(l.conn.clone(), o.copy.clone(), stopped));
+        o.on = Some((l.id, stop));
+        o.tries += 1;
+        // Find out soon if nobody is there.
+        l.pulse.ask(now);
+        let _ = l.replies.try_send(Message::Ping);
+        Some(now + self.pace.patience)
+    }
+
+    // Choosing and showing
+
+    /// Picks the line to use and publishes the status.
+    fn review(&mut self) {
+        let now = Instant::now();
+        // The newest session of each line.
+        let mut lines: HashMap<Line, (u64, Candidate)> = HashMap::new();
+        for l in &self.live {
+            let (relayed, rtt) = quality(&l.conn);
+            let line = l.line.clone();
+            let candidate = Candidate { line, relayed, rtt };
+            lines.insert(l.line.clone(), (l.id, candidate));
+        }
+        let (ids, candidates): (Vec<_>, Vec<_>) = lines.into_values().unzip();
+        let wish = self.wish(&candidates);
+        let chosen = self.chooser.choose(&wish, &candidates, now);
+        self.active = chosen.map(|i| ids[i]);
+        let active = chosen.map(|i| shown(&candidates[i]));
+
+        let as_wished =
+            wish == Line::Auto || active.as_ref().is_none_or(|a| a.line == wish && !a.relayed);
+        self.missing = (!as_wished).then(|| self.missing.unwrap_or(now));
+        let long = |since: Instant| now >= since + self.pace.wish;
+        let trouble = if active.is_some() {
+            let missing = self.missing.is_some_and(long);
+            missing.then(|| "选定的线路不通，暂时使用其他线路".into())
+        } else {
+            self.turned_away.clone().or_else(|| self.blocked.clone())
+        };
+
+        let mut lines: Vec<_> = candidates.iter().map(shown).collect();
+        lines.sort_by(|a, b| a.line.cmp(&b.line));
+        let status = LinkStatus {
+            peer: self.peer.clone(),
+            active,
+            lines,
+            settings: self.settings.clone(),
+            trouble,
+        };
+        let differs = {
+            let mut shown = lock(&self.status);
+            let differs = is_news(&shown, &status);
+            *shown = status;
+            differs
+        };
+        if differs {
+            self.inlet.changed();
+        }
+    }
+
+    /// The wish as the name of a line that exists, if there is one.
+    fn wish(&self, candidates: &[Candidate]) -> Line {
+        let Line::Address(wished) = &self.settings.line else {
+            return self.settings.line.clone();
+        };
+        let meant = ground::entered(wished);
+        let any_port = wished.parse::<IpAddr>().is_ok();
+        for c in candidates {
+            if let Line::Address(at) = &c.line
+                && (ground::entered(at).iter())
+                    .any(|a| meant.iter().any(|m| m == a || any_port && m.ip() == a.ip()))
+            {
+                return c.line.clone();
+            }
+        }
+        let towards = |a: &SocketAddr| self.surroundings.towards(*a);
+        match meant.first() {
+            Some(a) if is_tailscale(a.ip()) => Line::Tailscale,
+            Some(a) if towards(a).as_ref().is_some_and(is_card) => Line::Direct,
+            _ => self.settings.line.clone(),
+        }
+    }
+}
+
+fn peer_of(id: EndpointId, about: &About) -> Peer {
+    let text = |all: &[SocketAddr]| all.iter().map(ToString::to_string).collect();
+    Peer {
+        id: id.to_string(),
+        name: about.name.clone(),
+        addresses: text(&about.addresses),
+        direct: text(&about.direct),
+        relay: about.relay.as_ref().map(ToString::to_string),
+    }
+}
+
+/// Whether it goes through the public server, and how long an answer takes.
+fn quality(conn: &Connection) -> (bool, Duration) {
+    let paths = conn.paths();
+    let used = paths.iter().find(|p| p.is_selected());
+    let Some(path) = used.or_else(|| paths.iter().next()) else {
+        return (false, Duration::from_secs(1));
+    };
+    let relayed = matches!(path.remote_addr(), TransportAddr::Relay(_));
+    (relayed, path.rtt())
+}
+
+fn line_of(ground: &Ground, conn: &Connection) -> Line {
+    if is_card(ground) {
+        return Line::Direct;
+    }
+    let paths = conn.paths();
+    let mut remote = paths.iter().filter_map(|p| match p.remote_addr() {
+        TransportAddr::Ip(a) => Some(*a),
+        _ => None,
+    });
+    match remote.next() {
+        Some(a) if is_tailscale(a.ip()) => Line::Tailscale,
+        Some(a) => Line::Address(label(a)),
+        None => Line::Auto,
+    }
+}
+
+fn shown(c: &Candidate) -> ActiveLine {
+    let ms = c.rtt.as_secs_f64() * 1000.0;
+    ActiveLine {
+        line: c.line.clone(),
+        relayed: c.relayed,
+        rtt_ms: Some((ms.round() as u32).max(1)),
+    }
+}
+
+/// Small changes of the delay are not worth waking up everyone who watches.
+fn is_news(old: &LinkStatus, new: &LinkStatus) -> bool {
+    let delay = |s: &LinkStatus| s.active.as_ref().and_then(|a| a.rtt_ms).unwrap_or(0);
+    let (a, b) = (delay(old), delay(new));
+    if a.abs_diff(b) >= 10 && a.abs_diff(b) * 2 > a {
+        return true;
+    }
+    let plain = |s: &LinkStatus| {
+        let mut s = s.clone();
+        s.lines.iter_mut().for_each(|l| l.rtt_ms = None);
+        s.active.iter_mut().for_each(|l| l.rtt_ms = None);
+        s
+    };
+    plain(old) != plain(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_changes_are_announced() {
+        let status = |rtt_ms, relayed| {
+            let line = ActiveLine {
+                line: Line::Direct,
+                relayed,
+                rtt_ms: Some(rtt_ms),
+            };
+            LinkStatus {
+                active: Some(line.clone()),
+                lines: vec![line],
+                ..LinkStatus::default()
+            }
+        };
+        assert!(!is_news(&status(4, false), &status(9, false)));
+        assert!(!is_news(&status(100, false), &status(120, false)));
+        assert!(is_news(&status(4, false), &status(40, false)));
+        assert!(is_news(&status(4, false), &status(4, true)));
+        assert!(is_news(&LinkStatus::default(), &status(4, false)));
+    }
+}
