@@ -1,8 +1,8 @@
 # copyferry
 
-Mac 和 Linux 的剪贴板历史工具。Mac 上是菜单栏软件，Linux 上是状态栏图标和窗口，两个系统都有命令行。
+Mac 和 Linux 的剪贴板历史工具，可以在两台电脑之间同步剪贴板。Mac 上是菜单栏软件，Linux 上是状态栏图标和窗口，两个系统都有命令行。
 
-目前每台机器各自记录历史。两台之间的同步在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
+串流和发送文件在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
 
 ## Mac 软件
 
@@ -22,6 +22,8 @@ scripts/build-mac.sh         # 生成 dist/copyferry.app
 如果用过 `copyferry autostart on`，软件第一次打开时会停止并取消那个服务，自己接着记录，历史不变。软件运行时命令行照常可用，程序也在 `copyferry.app/Contents/Helpers/copyferry`。
 
 软件意外退出后不会自己重新打开，菜单栏里看不到图标时请手动打开。
+
+与另一台电脑配对时，macOS 会询问是否允许访问本地网络。不允许的话，同一局域网里的直连不可用。
 
 macOS 可能会询问是否允许读取剪贴板。允许后如果仍然每次都问，菜单顶部会有一行，点它可以到系统设置里改为始终允许。软件是临时签名，自己重新编译后系统可能会再问一次。
 
@@ -52,6 +54,30 @@ rm ~/.local/bin/copyferry ~/.local/bin/copyferry-ui
 rm ~/.local/share/applications/io.github.gigglewang.copyferry.desktop
 rm ~/.local/share/icons/hicolor/scalable/apps/io.github.gigglewang.copyferry.svg
 ```
+
+## 两台电脑同步
+
+在两台电脑上都装好以后：
+
+1. 在其中一台的「设置 → 另一台电脑」里点「生成并复制」，或执行 `copyferry pair`。
+2. 把配对码发到另一台，粘贴到同一个地方，或执行 `copyferry pair -` 后粘贴。
+
+配对码 10 分钟内有效，只能用一次。它相当于一把钥匙，不要发给别人。
+
+之后在一台上复制，在另一台上就能粘贴，两边的历史里都有。只同步配对以后新复制的内容。暂停记录期间不发送也不接收，标记为密码的内容和被忽略的应用也不会同步。
+
+| 线路 | 说明 |
+|---|---|
+| 自动（默认） | 选延迟最低的，断了就换 |
+| 直连 | 通过网卡直接连接，不在同一个网络时打洞。数据不经过 Clash 等软件的虚拟网卡 |
+| Tailscale | 两台都登录了 Tailscale 时可用 |
+| 地址 | homescale 等其他网络的地址，会自动发现，也可以手动填写 |
+
+指定的线路不通时先用别的，恢复后切回。都不通时经过公共服务器中转，内容仍然是加密的，服务器看不到。
+
+公共服务器由 [iroh](https://www.iroh.computer) 项目提供，用于两台电脑首次找到对方和中转。它能看到两边的公网地址、公钥和连接时间。可以在设置里关闭或换成自己的。
+
+通道使用 UDP 47651（直连）和 47650（Tailscale 等虚拟网络），被占用时换成随机端口。两边会同时发起连接，所以防火墙通常不用改。一直只能中转时，可以在其中一台放行这两个端口。
 
 ## 只安装命令行
 
@@ -87,7 +113,10 @@ Linux 上加 `--keep-running` 时只改变下次登录是否启动。也可以�
 | `copyferry delete 编号` | 删除一条 |
 | `copyferry clear [--all] [--yes]` | 清空历史。加 `--all` 时连置顶的和损坏后保留的旧文件也清空 |
 | `copyferry pause [15m\|1h]`、`resume` | 暂停或恢复记录。不写时长则一直暂停 |
-| `copyferry status` | 查看运行状态 |
+| `copyferry status` | 查看运行状态、对方和线路 |
+| `copyferry pair [配对码]` | 生成配对码，或与生成它的电脑配对 |
+| `copyferry unpair` | 取消配对 |
+| `copyferry line [auto\|direct\|tailscale\|地址]` | 查看或选择线路 |
 
 ## 会记录什么
 
@@ -96,7 +125,7 @@ Linux 上加 `--keep-running` 时只改变下次登录是否启动。也可以�
 - 不记录复制的文件，也不记录被系统标记为密码或临时内容的数据。
 - Mac 上还会忽略「密码」、1Password、Bitwarden 和 KeePassXC。判断依据是复制时位于最前面的应用，偶尔可能不准。
 
-**历史没有加密。** 数据只有当前用户能读取，但没有主动标记为敏感的密码会以明文保存。
+**历史没有加密。** 数据只有当前用户能读取，但没有主动标记为敏感的密码会以明文保存。配对以后，它们也会出现在另一台电脑的历史里。
 
 ## 数据和设置
 
@@ -119,7 +148,16 @@ ignored_apps = [
     "com.bitwarden.desktop",
     "org.keepassxc.keepassxc",
 ]
+
+[sync]
+line = "auto"             # auto、direct、tailscale 或一个地址
+addresses = []            # 对方的其他地址，通常不需要
+public_server = "default" # default、off 或 https:// 开头的地址
+text = true
+images = true
 ```
+
+`[peer]` 是已配对的电脑，由程序填写。这台电脑的密钥在同一目录的 `device.key` 里，不要复制到别的电脑。
 
 置顶的内容不会过期，也不计入上限。过期清理在服务启动或系统时间大幅变动 10 分钟后才开始，避免时间不准时误删。
 
@@ -137,6 +175,6 @@ scripts/linux.sh test --workspace --all-features   # 在 Linux 机器上运行
 scripts/linux-desktop.sh                           # 在 Linux 机器上一个看不见的桌面里操作界面，截图在 target/desktop
 ```
 
-自动测试使用独立的剪贴板，不会读写真实的剪贴板内容。
+自动测试使用独立的剪贴板，不会读写真实的剪贴板内容，网络测试只在本机内进行。
 
 `scripts/mac.sh fake` 编译使用模拟数据的软件，最后一行是所在目录。那里的 `Copyferry --render 目录` 把每个窗口画成图片并检查按键，`Copyferry --measure` 测量内存和打开时间，窗口都在屏幕之外。
