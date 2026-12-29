@@ -8,14 +8,29 @@ use copyferry_core::service::{Host, Service, StartClipboard};
 use copyferry_core::{Result, data_dir};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-/// Runs until the system or the user asks the process to stop. Fails when the
+/// Runs until the system or the user asks the process to stop, on Linux with
+/// a status icon if wanted. Fails when the
 /// service died, so that the service manager starts it again.
-pub fn run(clipboard: StartClipboard) -> Result<()> {
+pub fn run(clipboard: StartClipboard, icon: bool) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGTERM, SIGINT] {
         signal_hook::flag::register(signal, stop.clone())?;
     }
-    let service = Service::start(&data_dir()?, Host::Daemon, clipboard, || {})?;
+    let dir = data_dir()?;
+    #[cfg(target_os = "linux")]
+    let service = {
+        let (notifier, tray) = crate::tray::Tray::new(dir.clone());
+        let service = Service::start(&dir, Host::Daemon, clipboard, move || notifier.changed())?;
+        if icon {
+            tray.run(stop.clone());
+        }
+        service
+    };
+    #[cfg(not(target_os = "linux"))]
+    let service = {
+        let _ = icon;
+        Service::start(&dir, Host::Daemon, clipboard, || {})?
+    };
     while !stop.load(Ordering::Relaxed) && service.is_running() {
         wait(Duration::from_millis(500));
     }

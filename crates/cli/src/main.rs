@@ -3,6 +3,8 @@
 mod autostart;
 mod daemon;
 mod render;
+#[cfg(target_os = "linux")]
+mod tray;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -70,6 +72,10 @@ enum Command {
         #[cfg(feature = "test-util")]
         #[arg(long, hide = true)]
         fake_clipboard: bool,
+        /// Off by default, so tests put nothing on a real desktop.
+        #[cfg(feature = "test-util")]
+        #[arg(long, hide = true)]
+        icon: bool,
     },
 }
 
@@ -169,14 +175,18 @@ fn run(command: Command) -> Result<()> {
         #[cfg(feature = "test-util")]
         Command::Daemon {
             fake_clipboard: true,
-        } => daemon::run(Box::new(|events| {
-            use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
-            let _ = events.send(ClipEvent::Available);
-            // A closed channel means that the clipboard thread died.
-            std::mem::forget(events);
-            Box::new(FakeClipboard::default())
-        })),
-        Command::Daemon { .. } => daemon::run(Box::new(system_clipboard::start)),
+            icon,
+        } => daemon::run(
+            Box::new(|events| {
+                use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
+                let _ = events.send(ClipEvent::Available);
+                // A closed channel means that the clipboard thread died.
+                std::mem::forget(events);
+                Box::new(FakeClipboard::default())
+            }),
+            icon,
+        ),
+        Command::Daemon { .. } => daemon::run(Box::new(system_clipboard::start), true),
     }
 }
 
