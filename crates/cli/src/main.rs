@@ -3,6 +3,7 @@
 mod autostart;
 mod daemon;
 mod render;
+mod send;
 #[cfg(target_os = "linux")]
 mod tray;
 
@@ -85,6 +86,11 @@ enum Command {
             help = "auto（自动）、direct（直连）、tailscale，或另一台电脑的 IP 地址"
         )]
         line: Option<Line>,
+    },
+    #[command(about = "把文件发送到另一台电脑的「下载」文件夹")]
+    Send {
+        #[arg(value_name = "文件", required = true)]
+        files: Vec<std::path::PathBuf>,
     },
     #[command(about = "登录后自动启动后台服务")]
     Autostart {
@@ -197,6 +203,7 @@ fn run(command: Command) -> Result<()> {
             print("已取消配对\n")
         }
         Command::Line { line } => choose_line(line),
+        Command::Send { files } => send::send(&files),
         Command::Status => print(&render::status(&status()?, &TimeZone::system())),
         #[cfg(target_os = "linux")]
         Command::Autostart {

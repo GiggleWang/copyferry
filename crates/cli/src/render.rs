@@ -5,6 +5,7 @@ use copyferry_core::history::Entry;
 use copyferry_core::link::LinkStatus;
 use copyferry_core::protocol::Status;
 use copyferry_view::link;
+use copyferry_view::transfer;
 use copyferry_view::wording::size;
 use jiff::{Timestamp, tz::TimeZone};
 use unicode_segmentation::UnicodeSegmentation;
@@ -62,6 +63,12 @@ pub fn status(s: &Status, tz: &TimeZone) -> String {
         let summary = link::summary(l).unwrap_or_else(|| "未配对，执行 copyferry pair 开始".into());
         lines.push(format!("同步：{}", printable(&summary)));
         lines.extend(l.trouble.iter().map(|t| format!("提示：{}", printable(t))));
+        let transfers = transfer::rows(&l.transfers);
+        lines.extend(
+            transfers
+                .iter()
+                .map(|(_, t)| format!("文件：{}", printable(t))),
+        );
     }
     lines.extend(s.notice.iter().map(|n| format!("提示：{}", printable(n))));
     lines.join("\n") + "\n"

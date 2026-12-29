@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use copyferry_core::content::{self, Content};
 use copyferry_core::history::{Entry, History};
+use copyferry_core::link::LinkRequest;
 use copyferry_core::protocol::{Reply, Request, Status};
 use copyferry_core::{ipc, now_ms};
 
@@ -491,6 +492,84 @@ fn pictures_do_not_leave_their_memory_behind() {
         let latest = d.entries()[0].bytes as u32 / 1024;
         assert!(kb < latest + 15_000, "{name}: {kb} kB, picture {latest} kB");
     }
+}
+
+#[test]
+fn files_are_sent_from_the_command_line() {
+    let (a, b) = two();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("报告.txt"), "text").unwrap();
+    std::fs::write(dir.path().join("b_1.bin"), vec![7; 3_000_000]).unwrap();
+    // From the folder that it is called in.
+    let mut send = command(a.dir.path(), &["send", "报告.txt", "b_1.bin"]);
+    let out = send.current_dir(dir.path()).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(said, "已发送 报告.txt\n已发送 b_1.bin\n");
+    assert_eq!(out.stderr, b"", "no progress without a terminal");
+    let arrived = |name: &str| std::fs::read(b.dir.path().join("downloads").join(name));
+    assert_eq!(arrived("报告.txt").unwrap(), b"text");
+    assert_eq!(arrived("b_1.bin").unwrap(), vec![7; 3_000_000]);
+
+    let send = |args: &[&str]| {
+        let mut c = command(a.dir.path(), &[&["send"], args].concat());
+        c.current_dir(dir.path()).output().unwrap()
+    };
+    for (path, why) in [("nothing", "找不到 nothing"), (".", "文件夹")] {
+        let out = send(&["b_1.bin", path]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains(why), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_file_can_be_given_up_on_both_ends() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let (a, b) = two();
+    let dir = tempfile::tempdir().unwrap();
+    let long = dir.path().join("long");
+    File::create(&long).unwrap().set_len(8 << 30).unwrap();
+    let start = |stderr: Stdio| {
+        let long = long.to_str().unwrap();
+        let mut c = command(a.dir.path(), &["send", long]);
+        c.stderr(stderr).spawn().unwrap()
+    };
+    let moving = |d: &Daemon| {
+        let transfers = d.status().link.unwrap().transfers;
+        let moving = transfers.iter().find(|t| t.state.is_active() && t.done > 0);
+        moving.map(|t| t.id)
+    };
+    // By the person who sends, on a terminal.
+    let (mut screen, terminal) = terminal();
+    let mut child = start(terminal.into());
+    until("moves", 10, || moving(&b).is_some());
+    assert!(a.ok(&["status"]).contains("正在发送 long · "));
+    let mut shown = String::new();
+    while !shown.contains("MB/s") {
+        let mut some = [0; 4096];
+        let n = screen.read(&mut some).unwrap();
+        shown += &String::from_utf8_lossy(&some[..n]);
+    }
+    assert!(shown.contains("正在发送 long · "), "{shown:?}");
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    assert!(!child.wait().unwrap().success());
+    until("both stop", 5, || {
+        moving(&a).is_none() && moving(&b).is_none()
+    });
+
+    // By the person who receives.
+    let child = start(Stdio::piped());
+    until("moves", 10, || moving(&b).is_some());
+    let cancel = LinkRequest::Cancel {
+        ids: vec![moving(&b).unwrap()],
+    };
+    ipc::call(b.dir.path(), &Request::Link(cancel)).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let why = stderr(&out);
+    assert!(why.contains("long 未能发送：对方已取消"), "{why}");
+    let left = std::fs::read_dir(b.dir.path().join("downloads")).unwrap();
+    assert_eq!(left.count(), 0);
 }
 
 /// A computer that sleeps or loses its network says nothing at all.
