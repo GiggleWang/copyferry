@@ -348,10 +348,19 @@ mod tests {
     #[test]
     fn speaks_like_the_mac_app() {
         // The same texts are in mac/Tests/CopyferryKitTests/LinkTests.swift.
-        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","on":false,"text":true,"images":false},"trouble":null,"transfers":[]}"#;
+        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","on":false,"text":true,"images":false,"stream":true},"trouble":null,"transfers":[],"stream":{"taken":47989}}"#;
         let parsed: LinkStatus = serde_json::from_str(status).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), status);
-        let configure = r#"{"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure","on":false,"op":"link","public_server":"https:\/\/relay.example.com","text":true}"#;
+        for (state, text) in [
+            (StreamState::Off, "off"),
+            (StreamState::Ready, "ready"),
+            (StreamState::Running, "running"),
+            (StreamState::Relayed, "relayed"),
+            (StreamState::NoHost, "no_host"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), text);
+        }
+        let configure = r#"{"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure","on":false,"op":"link","public_server":"https:\/\/relay.example.com","stream":true,"text":true}"#;
         let request: crate::protocol::Request = serde_json::from_str(configure).unwrap();
         let expected = LinkRequest::Configure(parsed.settings);
         assert!(request == crate::protocol::Request::Link(expected));

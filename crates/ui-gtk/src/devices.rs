@@ -27,6 +27,7 @@ pub struct Devices {
     on: adw::SwitchRow,
     text: adw::SwitchRow,
     images: adw::SwitchRow,
+    stream: adw::SwitchRow,
     line: adw::ComboRow,
     addresses: adw::ExpanderRow,
     new_address: adw::EntryRow,
@@ -77,6 +78,10 @@ impl Devices {
             on: adw::SwitchRow::builder().title("同步剪贴板").build(),
             text: adw::SwitchRow::builder().title("同步文字").build(),
             images: adw::SwitchRow::builder().title("同步图片").build(),
+            stream: adw::SwitchRow::builder()
+                .title("允许串流")
+                .subtitle("让另一台电脑上的 Moonlight 连接这台的 Sunshine。在 Moonlight 里添加主机 127.0.0.1。")
+                .build(),
             line: combo("线路"),
             addresses,
             new_address: entry("添加 IP 地址"),
@@ -89,7 +94,7 @@ impl Devices {
         });
         this.own_code.set_subtitle(OWN_CODE);
         this.addresses.add_row(&this.new_address);
-        let rows: [&gtk::Widget; 11] = [
+        let rows: [&gtk::Widget; 12] = [
             this.trouble.upcast_ref(),
             this.own_code.upcast_ref(),
             this.their_code.upcast_ref(),
@@ -97,6 +102,7 @@ impl Devices {
             this.on.upcast_ref(),
             this.text.upcast_ref(),
             this.images.upcast_ref(),
+            this.stream.upcast_ref(),
             this.line.upcast_ref(),
             this.addresses.upcast_ref(),
             this.server.upcast_ref(),
@@ -141,6 +147,11 @@ impl Devices {
             });
             row.connect_active_notify(move |_| act());
         }
+        let act = self.on(|this| async move {
+            let on = this.stream.is_active();
+            this.change(|s| s.stream = on).await;
+        });
+        self.stream.connect_active_notify(move |_| act());
         let act = self.on(|this| async move {
             let line = this.chosen_line();
             this.change(|s| s.line = line).await;
@@ -199,11 +210,12 @@ impl Devices {
         ] {
             row.set_visible(!paired);
         }
-        let with_partner: [&gtk::Widget; 6] = [
+        let with_partner: [&gtk::Widget; 7] = [
             self.peer.upcast_ref(),
             self.on.upcast_ref(),
             self.text.upcast_ref(),
             self.images.upcast_ref(),
+            self.stream.upcast_ref(),
             self.line.upcast_ref(),
             self.addresses.upcast_ref(),
         ];
@@ -220,6 +232,7 @@ impl Devices {
         self.images.set_sensitive(new.settings.on);
         self.text.set_active(new.settings.text);
         self.images.set_active(new.settings.images);
+        self.stream.set_active(new.settings.stream);
         let lines = choices(new);
         if old.is_none_or(|o| choices(o) != lines || o.settings.line != new.settings.line) {
             let names: Vec<String> = lines.iter().map(wording).collect();

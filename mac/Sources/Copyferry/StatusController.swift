@@ -12,6 +12,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     /// While it is open.
     private weak var menu: NSMenu?
     private var isChoosing = false
+    private var activity: (any NSObjectProtocol)?
 
     override init() {
         super.init()
@@ -27,6 +28,19 @@ final class StatusController: NSObject, NSMenuDelegate {
         updateIcon()
         updateTransfers()
         notifications.update(overview.state.status?.link)
+        stayAwake(overview.state.status?.link?.stream == .running)
+    }
+
+    /// Without this, the system saves power by holding back what a program in
+    /// the background sends and receives. A picture can't wait.
+    private func stayAwake(_ needed: Bool) {
+        if needed, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "串流")
+        } else if !needed, let running = activity {
+            ProcessInfo.processInfo.endActivity(running)
+            activity = nil
+        }
     }
 
     /// Moves the numbers on in an open menu. Its lines stay where they are.
@@ -107,6 +121,18 @@ final class StatusController: NSObject, NSMenuDelegate {
             item.submenu = NSMenu()
             item.submenu?.addItem(
                 ActionItem("取消") { [weak self] in self?.ask(.link(.cancel(ids: ids))) })
+            return item
+        case .route(let routes):
+            let item = NSMenuItem(title: "线路", action: nil, keyEquivalent: "")
+            let choices = NSMenu()
+            choices.items = routes.map { route in
+                let item = ActionItem(route.text) { [weak self] in
+                    self?.ask(.link(.configure(route.change)))
+                }
+                item.state = route.chosen ? .on : .off
+                return item
+            }
+            item.submenu = choices
             return item
         case .sync(let on, let change):
             let item = ActionItem("同步剪贴板") { [weak self] in

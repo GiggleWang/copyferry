@@ -51,6 +51,9 @@ public struct LinkSettings: Codable, Equatable, Sendable {
     public var on = true
     public var text: Bool
     public var images: Bool
+    /// Whether the other computer may stream from this one. Not offered on the
+    /// Mac, but passed on.
+    public var stream = false
 
     public var isSyncing: Bool { on && (text || images) }
 
@@ -65,9 +68,65 @@ public struct LinkSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case line, addresses, on, text, images
+        case line, addresses, on, text, images, stream
         case publicServer = "public_server"
     }
+}
+
+/// What Moonlight on this Mac can expect.
+public enum StreamState: Codable, Equatable, Sendable {
+    /// The other computer allows nothing.
+    case off
+    case ready
+    case running
+    /// There is only a line through the public server.
+    case relayed
+    /// Another program has this port.
+    case taken(UInt16)
+    /// Sunshine does not run there.
+    case noHost
+
+    private enum Key: String, CodingKey {
+        case taken
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let c = try? decoder.container(keyedBy: Key.self) {
+            self = .taken(try c.decode(UInt16.self, forKey: .taken))
+            return
+        }
+        switch try decoder.singleValueContainer().decode(String.self) {
+        case "ready": self = .ready
+        case "running": self = .running
+        case "relayed": self = .relayed
+        case "no_host": self = .noHost
+        default: self = .off
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        if case .taken(let port) = self {
+            var c = encoder.container(keyedBy: Key.self)
+            return try c.encode(port, forKey: .taken)
+        }
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .ready: try c.encode("ready")
+        case .running: try c.encode("running")
+        case .relayed: try c.encode("relayed")
+        case .noHost: try c.encode("no_host")
+        default: try c.encode("off")
+        }
+    }
+}
+
+/// A line to choose from in the menu.
+public struct Route: Equatable, Sendable {
+    /// With how it is now.
+    public let text: String
+    public let chosen: Bool
+    /// What a click asks for.
+    public let change: LinkSettings
 }
 
 public struct LinkStatus: Codable, Equatable, Sendable {
@@ -97,10 +156,13 @@ public struct LinkStatus: Codable, Equatable, Sendable {
 
     public var peer: Peer?
     public var active: Active?
+    /// All that work now.
+    public var lines: [Active] = []
     public var settings: LinkSettings
     public var trouble: String?
     /// Files on their way, and those that ended a short while ago.
     public var transfers: [Transfer]?
+    public var stream: StreamState?
 
     /// One line for the menu. `nil` without a paired computer.
     public var summary: String? {
@@ -130,6 +192,44 @@ public struct LinkStatus: Codable, Equatable, Sendable {
             all.append(.address(address))
         }
         return all
+    }
+
+    public var routes: [Route] {
+        choices.map { line in
+            let now = lines.first { $0.line == line }
+            let text =
+                if line == .auto {
+                    line.wording
+                } else if let now {
+                    now.relayed ? "\(line.wording) · 只能中继" : now.way
+                } else {
+                    "\(line.wording) · 不通"
+                }
+            var change = settings
+            change.line = line
+            return Route(text: text, chosen: line == settings.line, change: change)
+        }
+    }
+
+    /// About streams, if there is something to say.
+    public var streamNote: String? {
+        guard let peer else { return nil }
+        return switch stream ?? .off {
+        case .off, .ready: nil
+        case .running: "正在串流"
+        case .relayed: "现在只能中继，不能串流"
+        case .taken(let port): "端口 \(port) 被其他程序占用，不能串流"
+        case .noHost: "\(peer.name) 上的 Sunshine 没有运行"
+        }
+    }
+
+    /// What Moonlight on this Mac can do now.
+    public var streamText: String {
+        switch stream ?? .off {
+        case .off: "先在另一台电脑的 copyferry 设置里打开「允许串流」。"
+        case .ready: "可以使用。在 Moonlight 里添加主机 127.0.0.1，线路在上面选。"
+        default: streamNote ?? ""
+        }
     }
 
     /// The usual port is not worth mentioning.

@@ -101,6 +101,21 @@ rm ~/.local/share/icons/hicolor/scalable/apps/io.github.gigglewang.copyferry.svg
 
 两台电脑都要是支持发送文件的版本。
 
+## 串流
+
+Moonlight 可以通过 copyferry 连接另一台电脑上的 Sunshine（或基于它的 Hermes 等），线路由 copyferry 选择，Moonlight 里只需要一个主机：
+
+1. 在 Linux 上打开「设置 → 另一台电脑 → 允许串流」，或执行 `copyferry stream on`。默认关闭。
+2. 在 Mac 的 Moonlight 里添加主机 `127.0.0.1`，按提示完成 Moonlight 自己的配对。
+3. 建议在 Moonlight 的设置里关闭「自动查找本地网络上的电脑」，并删除指向同一台电脑的其他主机。否则 Moonlight 可能绕过 copyferry 自己连接。
+
+在菜单的「线路」里可以随时换线路，正在进行的串流会接着走，不用重新连接。当前线路断开时，几秒内换到其他线路。走哪条由 Moonlight 所在的电脑决定。
+
+- 只有中继可用时不能串流，菜单里会说明。
+- Mac 上的端口只对这台电脑自己开放，只在对方允许串流时打开。端口被别的程序占用时，菜单会说明是哪一个。
+- 只能访问串流用的端口，不能访问 Sunshine 的管理页面。
+- 关闭「同步剪贴板」不影响串流。
+
 ## 只安装命令行
 
 不想要界面时可以只装它，不需要 GTK 开发包。Linux 上状态栏图标是服务的一部分，仍会出现，但打不开窗口。
@@ -140,6 +155,7 @@ Linux 上加 `--keep-running` 时只改变下次登录是否启动。也可以�
 | `copyferry unpair` | 取消配对 |
 | `copyferry send 文件…` | 把文件发送到另一台电脑的「下载」文件夹 |
 | `copyferry line [auto\|direct\|tailscale\|地址]` | 查看或选择线路 |
+| `copyferry stream [on\|off]` | 查看能否串流。在 Linux 上允许或不允许 |
 
 ## 会记录什么
 
@@ -179,6 +195,7 @@ public_server = "default" # default、off 或 https:// 开头的地址
 on = true                 # 同步的总开关
 text = true
 images = true
+stream = false            # 允许另一台电脑上的 Moonlight 连接这台的 Sunshine
 ```
 
 `[peer]` 是已配对的电脑，由程序填写。这台电脑的密钥在同一目录的 `device.key` 里，不要复制到别的电脑。

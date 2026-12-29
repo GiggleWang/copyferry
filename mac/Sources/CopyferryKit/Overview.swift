@@ -27,6 +27,8 @@ public final class Overview {
         case sendFiles
         /// Files on their way. A click may cancel these.
         case transfer(ids: [UInt64], text: String)
+        /// The lines to the other computer, for a menu of their own.
+        case route([Route])
         /// Shared with the other computer, or not. Holds what a click asks for.
         case sync(on: Bool, change: LinkSettings)
         case pause
@@ -83,7 +85,7 @@ public final class Overview {
                 lines.append(.note(notice))
             }
             if let link = status?.link {
-                lines += [link.summary, link.trouble].compactMap { $0.map(Line.note) }
+                lines += [link.summary, link.trouble, link.streamNote].compactMap { $0.map(Line.note) }
                 lines += transfers
             }
             if access != .allowed {
@@ -97,6 +99,7 @@ public final class Overview {
             if let link = status?.link, link.peer != nil {
                 let settings = link.settings
                 lines.append(.sendFiles)
+                lines.append(.route(link.routes))
                 lines.append(.sync(on: settings.isSyncing, change: settings.switched))
             }
             switch pause(now: now) {

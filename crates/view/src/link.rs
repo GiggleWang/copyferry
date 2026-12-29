@@ -1,6 +1,8 @@
 //! Wording and choices for the channel to the other computer.
 
-use copyferry_core::link::{ActiveLine, Line, LinkSettings, LinkStatus, address_of, is_tailscale};
+use copyferry_core::link::{
+    ActiveLine, Line, LinkSettings, LinkStatus, StreamState, address_of, is_tailscale,
+};
 
 pub fn wording(line: &Line) -> String {
     match line {
@@ -65,6 +67,60 @@ pub fn choices(l: &LinkStatus) -> Vec<Line> {
     }
     all.sort();
     all
+}
+
+/// A line to choose from in the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// With how it is now.
+    pub text: String,
+    pub chosen: bool,
+    /// What a click asks for.
+    pub change: LinkSettings,
+}
+
+pub fn routes(l: &LinkStatus) -> Vec<Route> {
+    let route = |line: Line| {
+        let name = wording(&line);
+        let now = l.lines.iter().find(|a| a.line == line);
+        let text = match now {
+            _ if line == Line::Auto => name,
+            None => format!("{name} · 不通"),
+            Some(a) if a.relayed => format!("{name} · 只能中继"),
+            Some(a) => way(a),
+        };
+        Route {
+            text,
+            chosen: line == l.settings.line,
+            change: LinkSettings {
+                line,
+                ..l.settings.clone()
+            },
+        }
+    };
+    choices(l).into_iter().map(route).collect()
+}
+
+/// About streams, if there is something to say.
+pub fn stream_note(l: &LinkStatus) -> Option<String> {
+    let peer = l.peer.as_ref()?;
+    Some(match l.stream {
+        StreamState::Off | StreamState::Ready => return None,
+        StreamState::Running => "正在串流".into(),
+        StreamState::Relayed => "现在只能中继，不能串流".into(),
+        StreamState::Taken(port) => format!("端口 {port} 被其他程序占用，不能串流"),
+        StreamState::NoHost => format!("{} 上的 Sunshine 没有运行", peer.name),
+    })
+}
+
+/// What Moonlight on this computer can do now.
+pub fn stream_state(l: &LinkStatus) -> String {
+    match l.stream {
+        _ if l.peer.is_none() => "未配对".into(),
+        StreamState::Off => "先在另一台电脑的 copyferry 设置里打开「允许串流」".into(),
+        StreamState::Ready => "可以使用，在 Moonlight 里添加主机 127.0.0.1".into(),
+        _ => stream_note(l).unwrap_or_default(),
+    }
 }
 
 /// The line that leads to an address.
@@ -167,6 +223,55 @@ pub(crate) mod tests {
             address("192.168.9.9:5"),
         ];
         assert_eq!(choices(&l), expected);
+    }
+
+    #[test]
+    fn the_menu_says_how_every_line_is() {
+        let mut l = connected(Line::Tailscale);
+        let direct = ActiveLine {
+            line: Line::Direct,
+            relayed: true,
+            rtt_ms: Some(30),
+        };
+        l.lines.push(direct);
+        l.settings.line = Line::Tailscale;
+        let all = routes(&l);
+        let texts: Vec<_> = all.iter().map(|r| r.text.as_str()).collect();
+        let expected = [
+            "自动",
+            "直连 · 只能中继",
+            "Tailscale · 5 毫秒",
+            "10.88.0.1 · 不通",
+        ];
+        assert_eq!(texts, expected);
+        let chosen: Vec<_> = all.iter().map(|r| r.chosen).collect();
+        assert_eq!(chosen, [false, false, true, false]);
+        assert_eq!(all[3].change.line, Line::Address("10.88.0.1".into()));
+        let rest = LinkSettings {
+            line: Line::Tailscale,
+            ..all[3].change.clone()
+        };
+        assert_eq!(rest, l.settings, "nothing else changes");
+    }
+
+    #[test]
+    fn streams_are_mentioned_when_there_is_something_to_say() {
+        let mut l = connected(Line::Direct);
+        let mut say = |stream| {
+            l.stream = stream;
+            (stream_note(&l), stream_state(&l))
+        };
+        let (note, state) = say(StreamState::Off);
+        assert!(note.is_none() && state.contains("允许串流"));
+        let (note, state) = say(StreamState::Ready);
+        assert!(note.is_none() && state.contains("127.0.0.1"));
+        let (note, state) = say(StreamState::Taken(47989));
+        assert_eq!(note.unwrap(), state);
+        assert_eq!(state, "端口 47989 被其他程序占用，不能串流");
+        let (note, _) = say(StreamState::NoHost);
+        assert_eq!(note.unwrap(), "desk 上的 Sunshine 没有运行");
+        assert_eq!(say(StreamState::Running).0.unwrap(), "正在串流");
+        assert_eq!(stream_state(&LinkStatus::default()), "未配对");
     }
 
     #[test]

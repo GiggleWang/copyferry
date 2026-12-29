@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use copyferry_core::content::{self, Content};
 use copyferry_core::history::{Entry, History};
-use copyferry_core::link::LinkRequest;
+use copyferry_core::link::{LinkRequest, StreamState};
 use copyferry_core::protocol::{Reply, Request, Status};
 use copyferry_core::{ipc, now_ms};
 
@@ -118,11 +118,21 @@ impl Drop for Daemon {
     }
 }
 
+/// The first port of a range for streams.
+fn stream_ports() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 10_000 + (std::process::id() % 3) as u16 * 3300;
+    base + NEXT.fetch_add(1, Ordering::Relaxed) % 110 * 30
+}
+
 fn spawn(dir: &Path, ports: &[u16]) -> Child {
     let mut command = command(dir, &["daemon", "--fake-clipboard"]);
     if !ports.is_empty() {
         let ports: Vec<_> = ports.iter().map(ToString::to_string).collect();
         command.args(["--loopback", &ports.join(",")]);
+        // Never the real ones, which may be in use.
+        command.args(["--stream-from", &stream_ports().to_string()]);
     }
     let mut child = command
         .stdout(Stdio::null())
@@ -570,6 +580,34 @@ fn a_file_can_be_given_up_on_both_ends() {
     assert!(why.contains("long 未能发送：对方已取消"), "{why}");
     let left = std::fs::read_dir(b.dir.path().join("downloads")).unwrap();
     assert_eq!(left.count(), 0);
+}
+
+#[test]
+fn streams_need_consent() {
+    let (a, b) = two();
+    let stream = |d: &Daemon| d.status().link.unwrap().stream;
+    assert_eq!(stream(&a), StreamState::Off);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(b.ok(&["stream"]).contains("允许另一台电脑串流：否"));
+        assert!(b.ok(&["stream", "on"]).contains("允许另一台电脑串流：是"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(a.ok(&["stream"]).contains("允许串流"));
+        let mut settings = b.status().link.unwrap().settings;
+        settings.stream = true;
+        ipc::call(
+            b.dir.path(),
+            &Request::Link(LinkRequest::Configure(settings)),
+        )
+        .unwrap();
+    }
+    until("offered", 10, || stream(&a) == StreamState::Ready);
+    #[cfg(not(target_os = "linux"))]
+    assert!(a.ok(&["stream"]).contains("127.0.0.1"));
+    let config = std::fs::read_to_string(b.dir.path().join("config.toml")).unwrap();
+    assert!(config.contains("stream = true"), "for the next start");
 }
 
 /// A computer that sleeps or loses its network says nothing at all.

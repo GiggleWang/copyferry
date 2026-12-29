@@ -112,6 +112,11 @@ struct DevicesSection: View {
         Picker("线路", selection: setting(status, \.line)) {
             ForEach(status.choices, id: \.self) { Text($0.wording).tag($0) }
         }
+        LabeledContent {
+        } label: {
+            Text("串流")
+            Text(status.streamText)
+        }
         DisclosureGroup("对方的其他地址", isExpanded: $showsAddresses) {
             ForEach(status.settings.addresses, id: \.self) { address in
                 LabeledContent(address) {

@@ -19,7 +19,7 @@ use copyferry_view::transfer::{self, Announcer};
 use copyferry_view::wording;
 use jiff::tz::TimeZone;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, Submenu};
+use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, Submenu};
 
 /// How often to look for D-Bus when there is none.
 const RETRY: Duration = Duration::from_secs(60);
@@ -294,7 +294,7 @@ fn slots(lines: Vec<Line>) -> Vec<(Line, bool)> {
     places.push(note());
     places.extend(std::iter::repeat_n(entry, 5));
     places.extend([Line::Separator, Line::History, Line::SendFiles]);
-    places.extend([sync, Line::Pause]);
+    places.extend([Line::Route(vec![]), sync, Line::Pause]);
     places.extend([Line::Resume { until: None }, Line::Separator]);
     places.extend([Line::Settings, Line::Quit]);
 
@@ -361,6 +361,28 @@ impl Icon {
                 ..Default::default()
             }
             .into(),
+            Line::Route(routes) => {
+                let options = routes.iter().map(|r| RadioItem {
+                    label: label(&r.text),
+                    ..Default::default()
+                });
+                let group = RadioGroup {
+                    selected: routes.iter().position(|r| r.chosen).unwrap_or(0),
+                    options: options.collect(),
+                    select: Box::new(move |icon: &mut Icon, chosen, _| {
+                        if let Some(route) = routes.get(chosen) {
+                            let request = LinkRequest::Configure(route.change.clone());
+                            let _ = icon.events.send(Event::Ask(Request::Link(request)));
+                        }
+                    }),
+                };
+                Submenu {
+                    label: "线路".into(),
+                    submenu: vec![group.into()],
+                    ..Default::default()
+                }
+                .into()
+            }
             Line::Sync { on, change } => CheckmarkItem {
                 label: "同步剪贴板".into(),
                 checked: on,
@@ -492,6 +514,7 @@ mod tests {
                 Line::Separator,
                 Line::History,
                 Line::SendFiles,
+                Line::Route(vec![]),
                 sync,
                 Line::Pause,
             ],

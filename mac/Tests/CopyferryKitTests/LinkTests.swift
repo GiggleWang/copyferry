@@ -12,12 +12,13 @@ struct LinkTests {
         "active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},\
         "lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],\
         "settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],\
-        "public_server":"https://relay.example.com","on":false,"text":true,"images":false},\
-        "trouble":null}
+        "public_server":"https://relay.example.com","on":false,"text":true,"images":false,\
+        "stream":true},"trouble":null,"stream":{"taken":47989}}
         """
     static let configure = """
         {"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure",\
-        "on":false,"op":"link","public_server":"https:\\/\\/relay.example.com","text":true}
+        "on":false,"op":"link","public_server":"https:\\/\\/relay.example.com",\
+        "stream":true,"text":true}
         """
 
     static func parsed() throws -> LinkStatus {
@@ -36,6 +37,46 @@ struct LinkTests {
         #expect(try json(.pairCode) == #"{"link":"pair_code","op":"link"}"#)
         #expect(try json(.pair(code: "c")) == #"{"code":"c","link":"pair","op":"link"}"#)
         #expect(try json(.unpair) == #"{"link":"unpair","op":"link"}"#)
+    }
+
+    @Test func streamsAreExplained() throws {
+        var link = try Self.parsed()
+        #expect(link.stream == .taken(47989))
+        #expect(link.streamNote == "端口 47989 被其他程序占用，不能串流")
+        #expect(link.streamText == link.streamNote)
+        func read(_ text: String) throws -> StreamState {
+            try JSONDecoder().decode(StreamState.self, from: Data(text.utf8))
+        }
+        link.stream = try read(#""no_host""#)
+        #expect(link.streamNote == "desk 上的 Sunshine 没有运行")
+        link.stream = try read(#""running""#)
+        #expect(link.streamNote == "正在串流")
+        link.stream = try read(#""relayed""#)
+        #expect(link.streamNote == "现在只能中继，不能串流")
+        link.stream = try read(#""ready""#)
+        #expect(link.streamNote == nil && link.streamText.contains("127.0.0.1"))
+        #expect(try read(#""off""#) == .off)
+        link.stream = nil
+        #expect(link.streamNote == nil && link.streamText.contains("允许串流"))
+        for state in [StreamState.off, .ready, .running, .relayed, .taken(1), .noHost] {
+            let again = try JSONDecoder().decode(
+                StreamState.self, from: try JSONEncoder().encode(state))
+            #expect(again == state)
+        }
+    }
+
+    @Test func theMenuSaysHowEveryLineIs() throws {
+        var link = try Self.parsed()
+        link.lines.append(.init(line: .tailscale, relayed: false, rttMs: 9))
+        let routes = link.routes
+        #expect(
+            routes.prefix(5).map(\.text) == [
+                "自动", "直连 · 不通", "Tailscale · 9 毫秒", "10.0.0.7 · 不通", "10.88.0.1 · 只能中继",
+            ])
+        #expect(routes.map(\.chosen).firstIndex(of: true) == 3)
+        var expected = link.settings
+        expected.line = .tailscale
+        #expect(routes[2].change == expected, "nothing else changes")
     }
 
     @Test func theChoicesAreWhatCouldWork() throws {

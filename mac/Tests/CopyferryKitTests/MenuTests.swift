@@ -53,6 +53,11 @@ struct MenuTests {
         #expect(state().menu(now: now).first == .note("desk · Tailscale · 5 毫秒"))
         #expect(sync()?.0 == true && sync()?.1.isSyncing == false)
 
+        #expect(state().menu(now: now).contains(.route(link.routes)))
+        link.stream = .running
+        #expect(state().menu(now: now)[1] == .note("正在串流"))
+        link.stream = nil
+
         link.active = nil
         link.trouble = "要更新"
         #expect(state().mood(now: now) == .apart)

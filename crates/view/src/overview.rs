@@ -34,6 +34,8 @@ pub enum Line {
         ids: Vec<u64>,
         text: String,
     },
+    /// The lines to the other computer, for a menu of their own.
+    Route(Vec<link::Route>),
     /// Shared with the other computer, or not. Holds what a click asks for.
     Sync {
         on: bool,
@@ -135,6 +137,7 @@ impl State {
         if let Some(l) = self.link() {
             lines.extend(link::summary(l).map(Line::Note));
             lines.extend(l.trouble.clone().map(Line::Note));
+            lines.extend(link::stream_note(l).map(Line::Note));
             let transfers = transfer::rows(&l.transfers).into_iter();
             lines.extend(transfers.map(|(ids, text)| Line::Transfer { ids, text }));
         }
@@ -148,6 +151,7 @@ impl State {
         lines.extend([Line::Separator, Line::History]);
         if let Some(l) = self.link().filter(|l| l.peer.is_some()) {
             lines.push(Line::SendFiles);
+            lines.push(Line::Route(link::routes(l)));
             lines.push(Line::Sync {
                 on: link::is_syncing(&l.settings),
                 change: link::switched(l.settings.clone()),
@@ -230,6 +234,12 @@ mod tests {
             text: "正在发送 a.zip · 43%".into(),
         };
         assert_eq!(with(l).menu(0)[1], expected);
+
+        let mut l = connected(Way::Tailscale);
+        l.stream = copyferry_core::link::StreamState::Running;
+        let menu = with(l.clone()).menu(0);
+        assert_eq!(menu[1], Line::Note("正在串流".into()));
+        assert!(menu.contains(&Line::Route(crate::link::routes(&l))));
 
         // One kind is enough to count as on.
         let mut l = connected(Way::Tailscale);

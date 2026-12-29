@@ -87,6 +87,16 @@ enum Command {
         )]
         line: Option<Line>,
     },
+    #[cfg_attr(
+        target_os = "linux",
+        command(about = "查看或更改是否允许另一台电脑上的 Moonlight 串流")
+    )]
+    #[cfg_attr(not(target_os = "linux"), command(about = "查看能否串流"))]
+    Stream {
+        #[cfg(target_os = "linux")]
+        #[arg(value_enum, value_name = "操作")]
+        action: Option<OnOff>,
+    },
     #[command(about = "把文件发送到另一台电脑的「下载」文件夹")]
     Send {
         #[arg(value_name = "文件", required = true)]
@@ -113,7 +123,24 @@ enum Command {
         #[cfg(feature = "test-util")]
         #[arg(long, hide = true, value_delimiter = ',')]
         loopback: Vec<u16>,
+        /// The first port for streams, in place of the real one.
+        #[cfg(feature = "test-util")]
+        #[arg(long, hide = true)]
+        stream_from: Option<u16>,
+        /// Uses the real networks, although the clipboard is not real.
+        #[cfg(feature = "test-util")]
+        #[arg(long, hide = true)]
+        real_lines: bool,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    #[value(help = "允许")]
+    On,
+    #[value(help = "不允许")]
+    Off,
 }
 
 #[derive(clap::Args)]
@@ -203,6 +230,17 @@ fn run(command: Command) -> Result<()> {
             print("已取消配对\n")
         }
         Command::Line { line } => choose_line(line),
+        #[cfg(target_os = "linux")]
+        Command::Stream { action } => {
+            if let Some(action) = action {
+                let mut settings = link()?.settings;
+                settings.stream = matches!(action, OnOff::On);
+                ask(&Request::Link(LinkRequest::Configure(settings)))?;
+            }
+            print(&render::stream(&link()?))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Command::Stream {} => print(&render::stream(&link()?)),
         Command::Send { files } => send::send(&files),
         Command::Status => print(&render::status(&status()?, &TimeZone::system())),
         #[cfg(target_os = "linux")]
@@ -238,23 +276,28 @@ fn run(command: Command) -> Result<()> {
             fake_clipboard: true,
             icon,
             loopback,
-        } => daemon::run(
-            Box::new(|events| {
+            stream_from,
+            real_lines,
+        } => {
+            let downloads = data_dir()?.join("downloads");
+            let mut channel = if real_lines {
+                Some(Options::trial(device_name(), downloads))
+            } else {
+                (!loopback.is_empty())
+                    .then(|| Options::loopback(device_name(), loopback, downloads))
+            };
+            if let (Some(options), Some(first)) = (&mut channel, stream_from) {
+                options.stream_from(first);
+            }
+            let clipboard: copyferry_core::service::StartClipboard = Box::new(|events| {
                 use copyferry_core::clipboard::ClipEvent;
                 let _ = events.send(ClipEvent::Available);
                 // A closed channel means that the clipboard thread died.
                 std::mem::forget(events);
                 Box::new(LatestOnly::default())
-            }),
-            match loopback[..] {
-                [] => None,
-                _ => {
-                    let downloads = data_dir()?.join("downloads");
-                    Some(Options::loopback(device_name(), loopback, downloads))
-                }
-            },
-            icon,
-        ),
+            });
+            daemon::run(clipboard, channel, icon)
+        }
         Command::Daemon { .. } => daemon::run(
             Box::new(system_clipboard::start),
             Some(Options::new(device_name())),

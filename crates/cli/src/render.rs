@@ -63,6 +63,7 @@ pub fn status(s: &Status, tz: &TimeZone) -> String {
         let summary = link::summary(l).unwrap_or_else(|| "未配对，执行 copyferry pair 开始".into());
         lines.push(format!("同步：{}", printable(&summary)));
         lines.extend(l.trouble.iter().map(|t| format!("提示：{}", printable(t))));
+        lines.extend(link::stream_note(l).map(|t| format!("提示：{}", printable(&t))));
         let transfers = transfer::rows(&l.transfers);
         lines.extend(
             transfers
@@ -72,6 +73,20 @@ pub fn status(s: &Status, tz: &TimeZone) -> String {
     }
     lines.extend(s.notice.iter().map(|n| format!("提示：{}", printable(n))));
     lines.join("\n") + "\n"
+}
+
+/// Whether the other computer may stream from here, and the other way round.
+pub fn stream(l: &LinkStatus) -> String {
+    let mut out = String::new();
+    if cfg!(target_os = "linux") {
+        let allowed = if l.settings.stream { "是" } else { "否" };
+        out += &format!("允许另一台电脑串流：{allowed}\n");
+        out +=
+            &link::stream_note(l).map_or(String::new(), |n| format!("现在：{}\n", printable(&n)));
+    } else {
+        out += &format!("串流：{}\n", printable(&link::stream_state(l)));
+    }
+    out
 }
 
 /// The choice of the line, and what works now.
