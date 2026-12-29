@@ -9,6 +9,7 @@ use copyferry_core::{Error, Result, data_dir};
 use copyferry_view::settings::{choices, deletes_entries};
 use gtk::{gio, glib};
 
+use crate::devices::Devices;
 use crate::service::{ask, changes, command, start, starts_at_login};
 
 const DAYS: &[u32] = &[1, 3, 7, 14, 30, 90, 365];
@@ -26,6 +27,7 @@ struct Parts {
     limits: adw::PreferencesGroup,
     /// In effect.
     settings: RefCell<Option<Settings>>,
+    devices: Rc<Devices>,
     /// The widgets are being filled, so their changes mean nothing.
     filling: Cell<bool>,
 }
@@ -55,7 +57,7 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
 
     let about = adw::PreferencesGroup::builder()
         .title("关于")
-        .description("历史只保存在这台电脑上，没有加密。以你的账户运行的程序可以读取它。")
+        .description("历史保存在这台电脑上，没有加密。以你的账户运行的程序可以读取它。")
         .build();
     let version = adw::ActionRow::builder().title("版本").build();
     version.add_suffix(&gtk::Label::new(Some(env!("CARGO_PKG_VERSION"))));
@@ -65,8 +67,19 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
     about.add(&version);
     about.add(&place);
 
-    let page = adw::PreferencesPage::new();
-    for group in [&general, &limits, &about] {
+    // Shown once it is filled. Before that, the first row that can take the
+    // keyboard is somewhere in the middle, and the window would scroll there.
+    let page = adw::PreferencesPage::builder().visible(false).build();
+    let toasts = adw::ToastOverlay::new();
+    let devices = Devices::new({
+        let toasts = toasts.downgrade();
+        move |text| {
+            if let Some(toasts) = toasts.upgrade() {
+                toast(&toasts, text);
+            }
+        }
+    });
+    for group in [&general, &devices.group, &limits, &about] {
         page.add(group);
     }
     let body = adw::ToolbarView::builder().content(&page).build();
@@ -76,7 +89,6 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
         .button_label("启动")
         .build();
     body.add_top_bar(&stopped);
-    let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&body));
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -96,6 +108,7 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
         image_mb,
         limits,
         settings: RefCell::default(),
+        devices,
         filling: Cell::default(),
     });
     parts.connect(&clear, &folder);
@@ -105,7 +118,9 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
         while changes.recv().await.is_ok() {
             let Some(parts) = weak.upgrade() else { return };
             parts.read(false).await;
+            parts.devices.refresh().await;
             parts.read_login().await;
+            page.set_visible(true);
         }
     });
     // The handlers hold weak references. The window keeps the parts alive.
@@ -115,7 +130,7 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
     window
 }
 
-fn button(label: &str, classes: &[&str]) -> gtk::Button {
+pub fn button(label: &str, classes: &[&str]) -> gtk::Button {
     gtk::Button::builder()
         .label(label)
         .valign(gtk::Align::Center)
@@ -187,8 +202,7 @@ impl Parts {
     }
 
     fn toast(&self, text: &str) {
-        let toast = adw::Toast::new(&glib::markup_escape_text(text));
-        self.toasts.add_toast(toast);
+        toast(&self.toasts, text);
     }
 
     /// Shows what is in effect. Changes elsewhere are rare, so without `reset`
@@ -288,6 +302,10 @@ impl Parts {
         dialog.set_default_response(Some("cancel"));
         dialog.choose_future(Some(&self.window)).await
     }
+}
+
+fn toast(toasts: &adw::ToastOverlay, text: &str) {
+    toasts.add_toast(adw::Toast::new(&glib::markup_escape_text(text)));
 }
 
 fn fill<T: Ord + Copy>(row: &adw::ComboRow, usual: &[T], current: T, name: fn(T) -> String) {

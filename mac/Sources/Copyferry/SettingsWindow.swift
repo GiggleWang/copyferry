@@ -1,4 +1,5 @@
 import AppKit
+import CopyferryKit
 import SwiftUI
 
 /// Created when needed and gone when closed.
@@ -20,8 +21,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    static func content() -> NSViewController {
-        NSHostingController(rootView: SettingsView())
+    static func content(link: LinkModel = LinkModel()) -> NSViewController {
+        NSHostingController(rootView: SettingsView(link: link))
     }
 
     func windowWillClose(_ notification: Notification) {

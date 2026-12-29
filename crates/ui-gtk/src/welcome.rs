@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use adw::prelude::*;
 use copyferry_core::data_dir;
 
-const TEXT: &str = "你复制的文字和图片会保存在这台电脑上，默认保留 7 天，不会发送到别处。\
+const TEXT: &str = "你复制的文字和图片会保存在这台电脑上，默认保留 7 天。只有你自己配对的另一台电脑也会收到，不会发送到别处。\
 从状态栏图标可以查看和重新复制。
 
 历史没有加密。密码管理器标记为敏感的内容不会记录，但其他地方复制的密码和验证码会。\

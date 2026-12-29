@@ -10,7 +10,7 @@ use crate::clipboard::{ClipEvent, Clipboard};
 use crate::config::Config;
 use crate::content::{Content, Skip};
 use crate::history::{History, Limits};
-use crate::link::{Link, LinkRequest, LinkSettings, Peer, Ticket};
+use crate::link::{Link, LinkRequest, LinkSettings, Peer, Ticket, address_of};
 use crate::protocol::{Host, Reply, Request, Status};
 
 pub(crate) const NO_LINK: &str = "同步功能没有启动";
@@ -285,7 +285,9 @@ impl Engine {
             // The service waits. The engine only knows the present.
             Request::Wait { .. } => Reply::Revision(self.revision),
             // Only the settings are kept here. The service asks the link.
-            Request::Link(LinkRequest::Configure(s)) => {
+            Request::Link(LinkRequest::Configure(mut s)) => {
+                let checked = s.addresses.iter().map(|a| address_of(a));
+                s.addresses = checked.collect::<Result<_>>()?;
                 self.change_config(|c| c.sync = s)?;
                 Reply::Done
             }

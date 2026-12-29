@@ -53,13 +53,15 @@ public struct Status: Codable, Equatable, Sendable {
     let pausedUntil: Int64?
     public let stats: Stats
     public let notice: String?
+    /// Without a channel, nothing.
+    public var link: LinkStatus?
 
     public var pause: Pause? {
         pausedUntil.map { $0 == .max ? .untilResumed : .until(Date(milliseconds: $0)) }
     }
 
     enum CodingKeys: String, CodingKey {
-        case version, device, clipboard, stats, notice
+        case version, device, clipboard, stats, notice, link
         case pausedUntil = "paused_until"
     }
 }
@@ -93,6 +95,7 @@ public enum Request: Equatable, Sendable {
     case status
     case settings
     case configure(HistorySettings)
+    case link(LinkRequest)
 }
 
 extension Request: Encodable {
@@ -133,6 +136,9 @@ extension Request: Encodable {
         case .configure(let settings):
             try c.encode("configure", forKey: .op)
             try settings.encode(to: encoder)
+        case .link(let request):
+            try c.encode("link", forKey: .op)
+            try request.encode(to: encoder)
         }
     }
 }

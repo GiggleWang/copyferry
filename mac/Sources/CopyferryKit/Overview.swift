@@ -5,6 +5,8 @@ import Foundation
 public final class Overview {
     public enum Mood: Sendable {
         case recording, paused, broken
+        /// Records, but the paired computer can't be reached.
+        case apart
     }
 
     /// How the system treats our reading of the clipboard.
@@ -22,6 +24,8 @@ public final class Overview {
         case entry(Entry)
         case separator
         case history
+        /// Shared with the other computer, or not. Holds what a click asks for.
+        case sync(on: Bool, change: LinkSettings)
         case pause
         /// Without a time, paused until resumed.
         case resume(until: Date?)
@@ -51,7 +55,10 @@ public final class Overview {
             if problem != nil || status?.clipboard != nil {
                 return .broken
             }
-            return pause(now: now) == nil ? .recording : .paused
+            if pause(now: now) != nil {
+                return .paused
+            }
+            return status?.link?.isApart == true ? .apart : .recording
         }
 
         public func menu(now: Date = .now) -> [Line] {
@@ -65,6 +72,9 @@ public final class Overview {
             if let notice = status?.notice {
                 lines.append(.note(notice))
             }
+            if let link = status?.link {
+                lines += [link.summary, link.trouble].compactMap { $0.map(Line.note) }
+            }
             if access != .allowed {
                 lines.append(.allowAccess(access))
             }
@@ -73,6 +83,12 @@ public final class Overview {
             }
             lines += recent.isEmpty ? [.note("还没有记录")] : recent.map { .entry($0) }
             lines += [.separator, .history]
+            if let link = status?.link, link.peer != nil {
+                let on = link.settings.isSyncing
+                var change = link.settings
+                (change.text, change.images) = (!on, !on)
+                lines.append(.sync(on: on, change: change))
+            }
             switch pause(now: now) {
             case nil: lines.append(.pause)
             case .untilResumed: lines.append(.resume(until: nil))

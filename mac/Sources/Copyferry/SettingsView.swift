@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @State private var model = SettingsModel()
+    @State private var link: LinkModel
     @State private var startsAtLogin = LoginItem.isOn
     @State private var needsApproval = LoginItem.needsApproval
     @State private var loginProblem: String?
@@ -13,9 +14,14 @@ struct SettingsView: View {
     @State private var asksToClear = false
     @State private var cleared: Int?
 
+    init(link: LinkModel = LinkModel()) {
+        _link = State(initialValue: link)
+    }
+
     var body: some View {
         Form {
             general
+            DevicesSection(model: link)
             if let settings = model.settings {
                 history(settings)
                 ignoredApps(settings)
@@ -30,6 +36,8 @@ struct SettingsView: View {
         .frame(width: 480)
         .frame(minHeight: 640)
         .task { await model.load() }
+        // Not in the section: nothing starts there while it is empty.
+        .task { await link.follow() }
         .onReceive(
             NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
         ) { _ in readLoginItem() }
@@ -236,7 +244,7 @@ struct SettingsView: View {
         } header: {
             Text("关于")
         } footer: {
-            note("历史只保存在这台电脑上，没有加密。以你的账户运行的程序可以读取它。")
+            note("历史保存在这台电脑上，没有加密。以你的账户运行的程序可以读取它。")
         }
     }
 

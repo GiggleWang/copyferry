@@ -59,6 +59,11 @@
                 let settings = SettingsWindow.content()
                 settings.preferredContentSize = NSSize(width: 480, height: 940)
                 await window("settings-\(name)", out, settings)
+                for paired in [false, true] {
+                    let link = SettingsWindow.content(link: Self.link(paired: paired))
+                    link.preferredContentSize = NSSize(width: 480, height: 1340)
+                    await window("devices-\(paired ? "paired" : "unpaired")-\(name)", out, link)
+                }
                 Core.shared.stop()
             }
             NSApp.appearance = NSAppearance(named: .aqua)
@@ -101,6 +106,26 @@
             await window(name, out, controller)
             model.close()
         }
+
+        /// The channel as it would be with another computer.
+        private static func link(paired: Bool) -> LinkModel {
+            let json = """
+                {"op":"status","data":{"version":"1","device":"mac","clipboard":null,
+                "paused_until":null,"notice":null,
+                "stats":{"entries":0,"pinned":0,"text_bytes":0,"image_bytes":0},
+                "link":{"peer":\(paired ? peer : "null"),"active":\(paired ? active : "null"),
+                "lines":[],"trouble":\(paired ? "null" : "\"对方取消了配对\""),
+                "settings":{"line":"auto","addresses":["10.0.0.7"],
+                "public_server":"default","text":true,"images":false}}}}
+                """
+            return LinkModel { _ in
+                try JSONDecoder().decode(Reply.self, from: Data(json.utf8))
+            }
+        }
+
+        private static let peer =
+            #"{"id":"x","name":"yixiao-intel","addresses":["100.64.0.1:47650","10.88.0.1:47650"]}"#
+        private static let active = #"{"line":"tailscale","relayed":false,"rtt_ms":5}"#
 
         /// A full history: 460 texts and 40 screenshots.
         private static func measure() async {

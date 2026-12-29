@@ -64,12 +64,18 @@ impl Shared {
     fn answer(&self, request: Request) -> Reply {
         let link = || self.with(|e| e.link.clone());
         match request {
-            Request::Link(request) => {
-                if let LinkRequest::Configure(_) = &request {
-                    let saved = self.with(|e| e.handle(Request::Link(request.clone()), now_ms()));
+            Request::Link(mut request) => {
+                if let LinkRequest::Configure(settings) = &mut request {
+                    let change = Request::Link(LinkRequest::Configure(settings.clone()));
+                    // The link hears what was saved, which was checked.
+                    let (saved, now) = self.with(|e| {
+                        let reply = e.handle(change, now_ms());
+                        (reply, e.link_settings())
+                    });
                     if saved != Reply::Done {
                         return saved;
                     }
+                    *settings = now;
                 }
                 match link() {
                     Some(link) => link.answer(request),
@@ -372,6 +378,40 @@ mod tests {
         assert!(service.handle(request) == Reply::Done);
         assert_eq!(service.inlet().settings(), settings);
         assert!(changes.load(Ordering::SeqCst) > before);
+    }
+
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<LinkRequest>>);
+
+    impl Link for Told {
+        fn copied(&self, _: &content::Content) {}
+        fn answer(&self, request: LinkRequest) -> Reply {
+            self.0.lock().unwrap().push(request);
+            Reply::Done
+        }
+        fn status(&self) -> LinkStatus {
+            LinkStatus::default()
+        }
+    }
+
+    #[test]
+    fn the_link_hears_what_was_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let (service, _events, _) = start(d.path()).unwrap();
+        let link = Arc::new(Told::default());
+        service.attach(link.clone());
+        let ask = |address: &str| {
+            let settings = LinkSettings {
+                addresses: vec![address.into()],
+                ..LinkSettings::default()
+            };
+            service.handle(Request::Link(LinkRequest::Configure(settings)))
+        };
+        assert!(ask(" 10.0.0.2 ") == Reply::Done);
+        assert!(matches!(ask("example.com"), Reply::Error(e) if e.contains("example.com")));
+        let saved = service.inlet().settings();
+        assert_eq!(saved.addresses, ["10.0.0.2"]);
+        assert!(*link.0.lock().unwrap() == [LinkRequest::Configure(saved)]);
     }
 
     #[test]

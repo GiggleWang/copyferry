@@ -9,13 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use copyferry_core::content::Kind;
+use copyferry_core::history::Entry;
+use copyferry_core::link::{LinkRequest, LinkSettings};
 use copyferry_core::protocol::{Reply, Request};
 use copyferry_core::{Error, Result, ipc, now_ms};
 use copyferry_view::overview::{Line, Mood, State};
 use copyferry_view::wording;
 use jiff::tz::TimeZone;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem, Submenu};
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, Submenu};
 
 /// How often to look for D-Bus when there is none.
 const RETRY: Duration = Duration::from_secs(60);
@@ -211,6 +214,7 @@ impl ksni::Tray for Icon {
     fn title(&self) -> String {
         match self.state.mood(now_ms()) {
             Mood::Recording => "copyferry",
+            Mood::Apart => "copyferry：未连接到另一台电脑",
             Mood::Paused => "copyferry：已暂停记录",
             Mood::Broken => "copyferry：剪贴板不可用",
         }
@@ -220,6 +224,7 @@ impl ksni::Tray for Icon {
     fn icon_name(&self) -> String {
         match self.state.mood(now_ms()) {
             Mood::Recording => "edit-paste-symbolic",
+            Mood::Apart => "network-offline-symbolic",
             Mood::Paused => "media-playback-pause-symbolic",
             Mood::Broken => "dialog-warning-symbolic",
         }
@@ -227,9 +232,70 @@ impl ksni::Tray for Icon {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let lines = self.state.menu(now_ms());
-        lines.into_iter().map(|line| self.item(line)).collect()
+        let lines = slots(self.state.menu(now_ms()));
+        let items = lines.into_iter().map(|(line, visible)| {
+            let mut item = self.item(line);
+            match &mut item {
+                MenuItem::Standard(i) => i.visible = visible,
+                MenuItem::Checkmark(i) => i.visible = visible,
+                MenuItem::Submenu(i) => i.visible = visible,
+                _ => {}
+            }
+            item
+        });
+        items.collect()
     }
+}
+
+/// Gives every line a fixed place and hides the places that are not needed.
+/// The extension of Ubuntu mixes up the order when items move or change their
+/// kind while the icon is shown.
+fn slots(lines: Vec<Line>) -> Vec<(Line, bool)> {
+    let note = || Line::Note(String::new());
+    let entry = Line::Entry(Entry {
+        id: 0,
+        kind: Kind::Text,
+        preview: String::new(),
+        bytes: 0,
+        width: None,
+        height: None,
+        copied_at: 0,
+        source: String::new(),
+        uses: 0,
+        pinned: false,
+    });
+    let sync = Line::Sync {
+        on: false,
+        change: LinkSettings::default(),
+    };
+    let mut places: Vec<Line> = std::iter::repeat_with(note).take(6).collect();
+    places.extend(std::iter::repeat_n(entry, 5));
+    places.extend([Line::Separator, Line::History, sync, Line::Pause]);
+    places.extend([Line::Resume { until: None }, Line::Separator]);
+    places.extend([Line::Settings, Line::Quit]);
+
+    // Separators can't be hidden. Notes are grey, so they need none.
+    let after_notes = lines
+        .windows(2)
+        .position(|w| matches!(w, [Line::Separator, Line::Entry(_) | Line::Note(_)]));
+    let mut lines = lines
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != after_notes)
+        .map(|(_, line)| line)
+        .peekable();
+    let mut all: Vec<_> = places
+        .into_iter()
+        .map(|place| {
+            let same = |l: &Line| std::mem::discriminant(l) == std::mem::discriminant(&place);
+            match lines.next_if(same) {
+                Some(line) => (line, true),
+                None => (place, false),
+            }
+        })
+        .collect();
+    all.extend(lines.map(|line| (line, true)));
+    all
 }
 
 impl Icon {
@@ -259,6 +325,16 @@ impl Icon {
                 window: "history",
                 token,
             })
+            .into(),
+            Line::Sync { on, change } => CheckmarkItem {
+                label: "同步剪贴板".into(),
+                checked: on,
+                activate: Box::new(move |icon: &mut Icon, _| {
+                    let request = LinkRequest::Configure(change.clone());
+                    let _ = icon.events.send(Event::Ask(Request::Link(request)));
+                }),
+                ..Default::default()
+            }
             .into(),
             Line::Pause => Submenu {
                 label: "暂停记录".into(),
@@ -326,8 +402,7 @@ fn label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use copyferry_core::content::Kind;
-    use copyferry_core::history::{Entry, Stats};
+    use copyferry_core::history::Stats;
     use copyferry_core::protocol::Status;
     use ksni::Tray as _;
 
@@ -343,6 +418,58 @@ mod tests {
             source: "x".into(),
             uses: 1,
             pinned: false,
+        }
+    }
+
+    #[test]
+    fn every_line_has_its_place() {
+        let note = |s: &str| Line::Note(s.into());
+        let sync = Line::Sync {
+            on: true,
+            change: LinkSettings::default(),
+        };
+        let kinds = |all: &[(Line, bool)]| {
+            let kind = |(l, _): &(Line, bool)| std::mem::discriminant(l);
+            all.iter().map(kind).collect::<Vec<_>>()
+        };
+        let menus = [
+            vec![note("empty"), Line::Separator, Line::History, Line::Pause],
+            vec![
+                note("a"),
+                note("b"),
+                Line::Separator,
+                note("empty"),
+                Line::Separator,
+                Line::History,
+                sync,
+                Line::Resume { until: Some(1) },
+            ],
+            vec![
+                note("a"),
+                Line::Separator,
+                Line::Entry(entry(1, Kind::Text, "x")),
+                Line::Entry(entry(2, Kind::Text, "y")),
+                Line::Separator,
+                Line::History,
+                Line::Pause,
+            ],
+        ];
+        let end = [Line::Separator, Line::Settings, Line::Quit];
+        let first = slots(menus[0].iter().chain(&end).cloned().collect());
+        for menu in menus {
+            let menu: Vec<_> = menu.into_iter().chain(end.clone()).collect();
+            let all = slots(menu.clone());
+            assert_eq!(kinds(&all), kinds(&first));
+            let shown = all.into_iter().filter(|(_, visible)| *visible);
+            let shown: Vec<_> = shown.map(|(line, _)| line).collect();
+            // All of it, in the same order, but for the line after the notes.
+            let has_two = menu.iter().filter(|l| **l == Line::Separator).count() > 2;
+            let place = menu.iter().position(|l| *l == Line::Separator);
+            let mut expected = menu;
+            if has_two {
+                expected.remove(place.unwrap());
+            }
+            assert_eq!(shown, expected);
         }
     }
 
@@ -387,11 +514,22 @@ mod tests {
         }
     }
 
+    /// The items that are not hidden.
+    fn shown(icon: &Icon) -> Vec<MenuItem<Icon>> {
+        let mut menu = icon.menu();
+        menu.retain(|item| match item {
+            MenuItem::Standard(i) => i.visible,
+            MenuItem::Checkmark(i) => i.visible,
+            MenuItem::Submenu(i) => i.visible,
+            _ => true,
+        });
+        menu
+    }
+
     #[test]
     fn the_menu_says_what_the_state_says() {
         let (icon, _) = icon();
-        let lines: Vec<String> = icon
-            .menu()
+        let lines: Vec<String> = shown(&icon)
             .iter()
             .map(|item| match item {
                 MenuItem::Standard(i) if i.enabled => displayed(&i.label),
@@ -405,7 +543,6 @@ mod tests {
             lines,
             [
                 &format!("({}…)", "很长".repeat(20)),
-                "-",
                 "图片 6×3",
                 "snake_case_name",
                 "-",
@@ -416,33 +553,33 @@ mod tests {
                 "退出 copyferry",
             ]
         );
-        assert!(matches!(&icon.menu()[2], MenuItem::Standard(i) if i.icon_data == [1, 2]));
+        assert!(matches!(&shown(&icon)[1], MenuItem::Standard(i) if i.icon_data == [1, 2]));
     }
 
     #[test]
     fn clicks_are_passed_on() {
         let (mut icon, events) = icon();
         let mut click = |place: usize| {
-            let menu = icon.menu();
+            let menu = shown(&icon);
             let MenuItem::Standard(item) = &menu[place] else {
                 panic!("not an item");
             };
             (item.activate)(&mut icon, Some("token".into()));
             events.try_recv().unwrap()
         };
-        assert!(matches!(click(3), Event::Ask(Request::Copy { id: 1 })));
+        assert!(matches!(click(2), Event::Ask(Request::Copy { id: 1 })));
         assert!(matches!(
-            click(5),
+            click(4),
             Event::Open { window: "history", token: Some(t) } if t == "token"
         ));
         assert!(matches!(
-            click(8),
+            click(7),
             Event::Open {
                 window: "settings",
                 ..
             }
         ));
-        assert!(matches!(click(9), Event::Quit));
+        assert!(matches!(click(8), Event::Quit));
     }
 
     #[test]

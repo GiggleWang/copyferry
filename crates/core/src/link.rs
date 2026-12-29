@@ -253,6 +253,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speaks_like_the_mac_app() {
+        // The same texts are in mac/Tests/CopyferryKitTests/LinkTests.swift.
+        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","text":true,"images":false},"trouble":null}"#;
+        let parsed: LinkStatus = serde_json::from_str(status).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), status);
+        let configure = r#"{"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure","op":"link","public_server":"https:\/\/relay.example.com","text":true}"#;
+        let request: crate::protocol::Request = serde_json::from_str(configure).unwrap();
+        let expected = LinkRequest::Configure(parsed.settings);
+        assert!(request == crate::protocol::Request::Link(expected));
+        for (json, expected) in [
+            (r#"{"link":"pair_code","op":"link"}"#, LinkRequest::PairCode),
+            (
+                r#"{"code":"c","link":"pair","op":"link"}"#,
+                LinkRequest::Pair { code: "c".into() },
+            ),
+            (r#"{"link":"unpair","op":"link"}"#, LinkRequest::Unpair),
+        ] {
+            let request: crate::protocol::Request = serde_json::from_str(json).unwrap();
+            assert!(
+                request == crate::protocol::Request::Link(expected),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
     fn tailscale_addresses() {
         for yes in ["100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1"] {
             assert!(is_tailscale(yes.parse().unwrap()), "{yes}");

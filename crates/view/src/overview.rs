@@ -5,16 +5,19 @@ use std::collections::BTreeMap;
 use base64::{Engine as _, prelude::BASE64_STANDARD as BASE64};
 use copyferry_core::content::Kind;
 use copyferry_core::history::Entry;
+use copyferry_core::link::{LinkSettings, LinkStatus};
 use copyferry_core::protocol::{Reply, Request, Status};
 use copyferry_core::{Error, Result};
 
-use crate::Ask;
+use crate::{Ask, link};
 
 const COUNT: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mood {
     Recording,
+    /// Records, but the paired computer can't be reached.
+    Apart,
     Paused,
     Broken,
 }
@@ -25,6 +28,11 @@ pub enum Line {
     Entry(Entry),
     Separator,
     History,
+    /// Shared with the other computer, or not. Holds what a click asks for.
+    Sync {
+        on: bool,
+        change: LinkSettings,
+    },
     Pause,
     /// Without a time, paused until resumed.
     Resume {
@@ -95,12 +103,18 @@ impl State {
         (until > now).then_some(until)
     }
 
+    fn link(&self) -> Option<&LinkStatus> {
+        self.status.as_ref()?.link.as_deref()
+    }
+
     pub fn mood(&self, now: i64) -> Mood {
         let clipboard = self.status.as_ref().and_then(|s| s.clipboard.as_ref());
         if self.problem.is_some() || clipboard.is_some() {
             Mood::Broken
         } else if self.paused_until(now).is_some() {
             Mood::Paused
+        } else if self.link().is_some_and(link::is_apart) {
+            Mood::Apart
         } else {
             Mood::Recording
         }
@@ -112,6 +126,10 @@ impl State {
             let clipboard = s.clipboard.iter().map(|why| format!("剪贴板不可用：{why}"));
             lines.extend(clipboard.chain(s.notice.clone()).map(Line::Note));
         }
+        if let Some(l) = self.link() {
+            lines.extend(link::summary(l).map(Line::Note));
+            lines.extend(l.trouble.clone().map(Line::Note));
+        }
         if !lines.is_empty() {
             lines.push(Line::Separator);
         }
@@ -120,6 +138,17 @@ impl State {
         }
         lines.extend(self.recent.iter().cloned().map(Line::Entry));
         lines.extend([Line::Separator, Line::History]);
+        if let Some(l) = self.link().filter(|l| l.peer.is_some()) {
+            let on = link::is_syncing(&l.settings);
+            lines.push(Line::Sync {
+                on,
+                change: LinkSettings {
+                    text: !on,
+                    images: !on,
+                    ..l.settings.clone()
+                },
+            });
+        }
         lines.push(match self.paused_until(now) {
             None => Line::Pause,
             Some(i64::MAX) => Line::Resume { until: None },
@@ -160,6 +189,63 @@ mod tests {
             status: Some(status),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn the_other_computer_is_in_the_menu() {
+        use crate::link::tests::connected;
+        use copyferry_core::link::Line as Way;
+        let with = |l: LinkStatus| {
+            state(Status {
+                link: Some(Box::new(l)),
+                ..status()
+            })
+        };
+        let s = with(connected(Way::Tailscale));
+        assert_eq!(s.mood(0), Mood::Recording);
+        let menu = s.menu(0);
+        assert_eq!(menu[0], Line::Note("desk · Tailscale · 5 毫秒".into()));
+        let change = |menu: &[Line]| {
+            let found = menu.iter().find_map(|l| match l {
+                Line::Sync { on, change } => Some((*on, change.clone())),
+                _ => None,
+            });
+            found.unwrap()
+        };
+        let (on, off) = change(&menu);
+        assert!(on && !off.text && !off.images);
+
+        // One kind is enough to count as on.
+        let mut l = connected(Way::Tailscale);
+        l.settings.images = false;
+        assert!(change(&with(l.clone()).menu(0)).0);
+        l.active = None;
+        l.trouble = Some("要更新".into());
+        let s = with(l.clone());
+        assert_eq!(s.mood(0), Mood::Apart);
+        assert_eq!(
+            s.menu(0)[..3],
+            [
+                Line::Note("desk · 未连接".into()),
+                Line::Note("要更新".into()),
+                Line::Separator
+            ]
+        );
+        l.settings.text = false;
+        let s = with(l);
+        assert_eq!(s.mood(0), Mood::Recording, "nothing is expected");
+        let (on, change) = change(&s.menu(0));
+        assert!(!on && change.text && change.images);
+
+        // Without a partner there is nothing to say, except about trouble.
+        let s = with(LinkStatus::default());
+        assert_eq!(s.menu(0), state(status()).menu(0));
+        let s = with(LinkStatus {
+            trouble: Some("对方取消了配对".into()),
+            ..LinkStatus::default()
+        });
+        assert_eq!(s.menu(0)[0], Line::Note("对方取消了配对".into()));
+        assert_eq!(s.mood(0), Mood::Recording);
     }
 
     #[test]

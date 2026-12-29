@@ -34,6 +34,39 @@ struct MenuTests {
             ])
     }
 
+    @Test func theOtherComputerIsInTheMenu() {
+        let settings = LinkSettings(
+            line: .auto, addresses: [], publicServer: "default", text: true, images: false)
+        var link = LinkStatus(
+            peer: .init(id: "x", name: "desk"),
+            active: .init(line: .tailscale, relayed: false, rttMs: 5), settings: settings)
+        func state() -> Overview.State {
+            var status = status()
+            status.link = link
+            return Overview.State(status: status)
+        }
+        func sync() -> (Bool, LinkSettings)? {
+            for case .sync(let on, let change) in state().menu(now: now) { return (on, change) }
+            return nil
+        }
+        #expect(state().mood(now: now) == .recording)
+        #expect(state().menu(now: now).first == .note("desk · Tailscale · 5 毫秒"))
+        #expect(sync()?.0 == true && sync()?.1.isSyncing == false)
+
+        link.active = nil
+        link.trouble = "要更新"
+        #expect(state().mood(now: now) == .apart)
+        #expect(state().menu(now: now).prefix(2) == [.note("desk · 未连接"), .note("要更新")])
+        link.settings.text = false
+        #expect(state().mood(now: now) == .recording, "nothing is expected")
+        #expect(sync()?.0 == false && sync()?.1.text == true && sync()?.1.images == true)
+
+        // Without a partner there is nothing to say, except about trouble.
+        link.peer = nil
+        link.trouble = nil
+        #expect(state().menu(now: now) == Overview.State(status: status()).menu(now: now))
+    }
+
     @Test func anEmptyHistorySaysSo() {
         #expect(Overview.State(status: status()).menu(now: now).first == .note("还没有记录"))
     }

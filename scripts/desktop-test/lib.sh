@@ -45,9 +45,9 @@ start_shell() {
   js 'Main.overview.hide(); Main.welcomeDialog?.close(); return 1' >/dev/null
 }
 
-# start_service [ENTRY...]: a service with a fake clipboard and an icon.
+# start_service [OPTION...]: a service with a fake clipboard and an icon.
 start_service() {
-  "$BIN/copyferry" daemon --fake-clipboard --icon >>"$OUT/$SCENARIO-service.log" 2>&1 &
+  "$BIN/copyferry" daemon --fake-clipboard --icon "$@" >>"$OUT/$SCENARIO-service.log" 2>&1 &
   service=$!
   n=50
   until "$BIN/copyferry" status >/dev/null 2>&1; do
@@ -97,3 +97,19 @@ scheme() { gsettings set org.gnome.desktop.interface color-scheme "$1"; }
 
 # count: how many entries there are.
 count() { "$BIN/copyferry" status | grep -o '[0-9]* 条' | head -1; }
+
+# partner ...: the command line of another computer, which is this one too.
+partner() { COPYFERRY_DIR=$HOME/partner "$BIN/copyferry" "$@"; }
+
+# until_ok SECONDS COMMAND...: wait until it succeeds.
+until_ok() {
+  n=$(($1 * 10))
+  shift
+  until "$@" >/dev/null 2>&1; do
+    n=$((n - 1))
+    [ $n -gt 0 ] || { echo "FAILED: waited for $*"; return 1; }
+    sleep 0.1
+  done
+}
+
+says() { "$BIN/copyferry" status | grep -q "$1"; }

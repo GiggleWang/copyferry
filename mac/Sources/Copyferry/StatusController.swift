@@ -25,11 +25,14 @@ final class StatusController: NSObject, NSMenuDelegate {
         image?.isTemplate = true
         item.button?.image = image
         item.button?.toolTip = text
+        // Dimmed, because this is nothing to act on: the other computer may be off.
+        item.button?.appearsDisabled = overview.state.mood() == .apart
     }
 
     static func icon(_ state: Overview.State) -> (symbol: String, text: String) {
         switch state.mood() {
         case .recording: ("list.clipboard", "copyferry")
+        case .apart: ("list.clipboard", "copyferry：未连接到另一台电脑")
         case .paused: ("pause.circle", "copyferry：已暂停记录")
         case .broken: ("exclamationmark.triangle", "copyferry：剪贴板不可用")
         }
@@ -73,6 +76,12 @@ final class StatusController: NSObject, NSMenuDelegate {
             return item
         case .history:
             return ActionItem("打开剪贴板历史") { [weak self] in self?.showHistory() }
+        case .sync(let on, let change):
+            let item = ActionItem("同步剪贴板") { [weak self] in
+                self?.ask(.link(.configure(change)))
+            }
+            item.state = on ? .on : .off
+            return item
         case .pause:
             let item = NSMenuItem(title: "暂停记录", action: nil, keyEquivalent: "")
             let choices = NSMenu()
