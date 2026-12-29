@@ -4,6 +4,9 @@ import CopyferryKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var status: StatusController?
+    /// Without it, the system may slow down an app that shows no window, and
+    /// copies in quick succession would be missed.
+    private var activity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if FAKE
@@ -12,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Self.handOver() {
             return
         }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "recording the clipboard")
         NSApp.mainMenu = Self.mainMenu()
         Task { await begin() }
     }
@@ -24,21 +29,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             #else
                 let outcome = await Takeover.system.run()
             #endif
-            guard case .failed(let why) = outcome else {
+            guard case .failed(let why, let lostService) = outcome else {
                 status = StatusController()
-                Welcome.showOnce(replacesService: outcome == .tookOver) { [weak self] in
+                await Welcome.showOnce(replacesService: outcome == .tookOver) { [weak self] in
                     self?.status?.showSettings()
                 }
                 return
             }
             let alert = NSAlert()
             alert.messageText = "copyferry 无法启动"
-            alert.informativeText =
-                why + "\n\n如果在终端里运行了 copyferry daemon，请先在那里按 Ctrl+C 停止它。历史不受影响。"
+            alert.informativeText = why + "\n\n历史不受影响。"
+            if CoreError(message: why).isAlreadyRunning {
+                alert.informativeText +=
+                    "如果在终端里运行了 copyferry daemon，请先在那里按 Ctrl+C 停止它。"
+            }
+            if lostService {
+                alert.informativeText +=
+                    "\n\n原来的后台服务没能恢复，现在没有在记录。如果重试仍不成功，可以在终端执行 copyferry autostart on。"
+            }
             alert.addButton(withTitle: "重试")
             alert.addButton(withTitle: "退出")
-            NSApp.activate()
-            if alert.runModal() != .alertFirstButtonReturn {
+            if await alert.ask() != .alertFirstButtonReturn {
                 NSApp.terminate(nil)
                 return
             }

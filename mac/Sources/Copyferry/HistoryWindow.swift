@@ -21,7 +21,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
             contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         panel.title = "剪贴板历史"
-        panel.level = .popUpMenu
+        panel.level = .statusBar
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -78,6 +78,16 @@ final class HistoryWindow: NSObject, NSWindowDelegate {
 /// the previous program is ready for pasting right after.
 private final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+
+    /// Another program seems to be in front, so people would not expect that
+    /// this ends the recording.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "q" {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func performClose(_ sender: Any?) {
         (delegate as? HistoryWindow)?.close()

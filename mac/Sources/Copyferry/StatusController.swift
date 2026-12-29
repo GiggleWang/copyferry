@@ -5,7 +5,7 @@ import CopyferryKit
 @MainActor
 final class StatusController: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let overview = Overview { Clipboard.asksEachTime() }
+    private let overview = Overview { Clipboard.access() }
     private let history = HistoryWindow()
     private let settings = SettingsWindow()
 
@@ -59,8 +59,10 @@ final class StatusController: NSObject, NSMenuDelegate {
                 item.toolTip = text
             }
             return item
-        case .allowAccess:
-            let item = ActionItem("系统每次复制都会询问，点此改为允许…") { Clipboard.openSystemSettings() }
+        case .allowAccess(let access):
+            let title =
+                access == .denied ? "在系统设置中允许读取剪贴板…" : "系统每次复制都会询问，点此改为允许…"
+            let item = ActionItem(title) { Clipboard.openSystemSettings() }
             item.image = Self.symbol("hand.raised")
             return item
         case .entry(let entry):
@@ -115,11 +117,10 @@ final class StatusController: NSObject, NSMenuDelegate {
             do {
                 try await Core.shared.send(request)
             } catch {
-                let alert = NSAlert(error: error)
+                let alert = NSAlert()
                 alert.messageText = "没有完成"
                 alert.informativeText = error.localizedDescription
-                NSApp.activate()
-                alert.runModal()
+                await alert.ask()
             }
         }
     }

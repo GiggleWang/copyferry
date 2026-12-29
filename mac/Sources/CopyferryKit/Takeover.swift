@@ -4,13 +4,15 @@
 public struct Takeover {
     public enum Outcome: Equatable, Sendable {
         case started, tookOver
-        case failed(String)
+        /// `lostService` when the login service could not be brought back.
+        case failed(String, lostService: Bool)
     }
 
     let start: () throws -> Void
     let isAgentInstalled: () -> Bool
     let stopAgent: () async -> Void
-    let startAgent: () async -> Void
+    let startAgent: () async -> Bool
+    let isAgentRunning: () async -> Bool
     let removeAgent: () -> Void
     let wait: () async -> Void
 
@@ -18,7 +20,8 @@ public struct Takeover {
         start: @escaping () throws -> Void,
         isAgentInstalled: @escaping () -> Bool,
         stopAgent: @escaping () async -> Void,
-        startAgent: @escaping () async -> Void,
+        startAgent: @escaping () async -> Bool,
+        isAgentRunning: @escaping () async -> Bool,
         removeAgent: @escaping () -> Void,
         wait: @escaping () async -> Void
     ) {
@@ -26,11 +29,12 @@ public struct Takeover {
         self.isAgentInstalled = isAgentInstalled
         self.stopAgent = stopAgent
         self.startAgent = startAgent
+        self.isAgentRunning = isAgentRunning
         self.removeAgent = removeAgent
         self.wait = wait
     }
 
-    /// How often to try while the login service is still shutting down.
+    /// How often to try something that the old service may still prevent.
     private static let rounds = 15
 
     public func run() async -> Outcome {
@@ -39,7 +43,7 @@ public struct Takeover {
                 try start()
                 return .started
             } catch {
-                return .failed(error.localizedDescription)
+                return .failed(error.localizedDescription, lostService: false)
             }
         }
         await stopAgent()
@@ -54,7 +58,13 @@ public struct Takeover {
             }
             await wait()
         }
-        await startAgent()
-        return .failed(problem)
+        // launchd refuses while the old one is still shutting down.
+        for _ in 0..<Self.rounds {
+            if await startAgent() {
+                return .failed(problem, lostService: false)
+            }
+            await wait()
+        }
+        return .failed(problem, lostService: await !isAgentRunning())
     }
 }

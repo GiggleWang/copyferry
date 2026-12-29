@@ -1,16 +1,21 @@
 import AppKit
+import CopyferryKit
 
 /// How the system treats programs that read the clipboard on their own.
 @MainActor
 enum Clipboard {
-    static func asksEachTime() -> Bool {
+    static func access() -> Overview.Access {
         #if FAKE
-            return false
+            return .allowed
         #else
             if #available(macOS 15.4, *) {
-                return NSPasteboard.general.accessBehavior == .ask
+                switch NSPasteboard.general.accessBehavior {
+                case .ask: return .asks
+                case .alwaysDeny: return .denied
+                default: return .allowed
+                }
             }
-            return false
+            return .allowed
         #endif
     }
 

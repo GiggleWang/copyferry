@@ -7,10 +7,18 @@ public final class Overview {
         case recording, paused, broken
     }
 
+    /// How the system treats our reading of the clipboard.
+    public enum Access: Sendable {
+        case allowed
+        /// Interrupts with a question after every copy.
+        case asks
+        case denied
+    }
+
     public enum Line: Equatable, Sendable {
         case note(String)
         /// Opens the system settings.
-        case allowAccess
+        case allowAccess(Access)
         case entry(Entry)
         case separator
         case history
@@ -29,8 +37,7 @@ public final class Overview {
         public var thumbnails: [Int64: Data] = [:]
         /// Why the core does not answer.
         public var problem: String?
-        /// The system interrupts with a question after every copy.
-        public var asksEachTime = false
+        public var access = Access.allowed
 
         /// The pause as of `now`. The core does not announce its end.
         func pause(now: Date) -> Status.Pause? {
@@ -58,8 +65,8 @@ public final class Overview {
             if let notice = status?.notice {
                 lines.append(.note(notice))
             }
-            if asksEachTime {
-                lines.append(.allowAccess)
+            if access != .allowed {
+                lines.append(.allowAccess(access))
             }
             if !lines.isEmpty {
                 lines.append(.separator)
@@ -78,14 +85,16 @@ public final class Overview {
     public private(set) var state = State()
 
     private let core: Core
-    private let asksEachTime: @MainActor () -> Bool
+    private let access: @MainActor () -> Access
     private var following: Task<Void, Never>?
     private var pauseEnd: Task<Void, Never>?
     private static let count = 5
+    /// Counts refreshes, so that a late answer to an older one can be dropped.
+    private var generation = 0
 
-    public init(core: Core = .shared, asksEachTime: @escaping @MainActor () -> Bool = { false }) {
+    public init(core: Core = .shared, access: @escaping @MainActor () -> Access = { .allowed }) {
         self.core = core
-        self.asksEachTime = asksEachTime
+        self.access = access
     }
 
     /// Calls `onUpdate` now and whenever the state may look different.
@@ -115,7 +124,9 @@ public final class Overview {
     }
 
     public func refresh() async {
-        var new = State(asksEachTime: asksEachTime())
+        generation += 1
+        let generation = generation
+        var new = State(access: access())
         do {
             guard case .status(let status) = try await core.send(.status) else { return }
             new.status = status
@@ -133,6 +144,8 @@ public final class Overview {
         } catch {
             new.problem = error.localizedDescription
         }
-        state = new
+        if generation == self.generation {
+            state = new
+        }
     }
 }

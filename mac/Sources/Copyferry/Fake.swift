@@ -20,7 +20,7 @@
                 try Core.shared.startFake(dir: dir, items: items)
                 return .started
             } catch {
-                return .failed(error.localizedDescription)
+                return .failed(error.localizedDescription, lostService: false)
             }
         }
 
@@ -65,6 +65,7 @@
             _ = await start()
             await history("search", out) { $0.query = "copy" }
             await history("nothing-found", out) { $0.query = "没有这个" }
+            await history("deleting", out) { await $0.clickDelete($0.entries[2].id) }
             await history("failure", out) { _ = await $0.copy(99) }
             await history("long-text", out) { model in
                 model.selection = model.entries.first { $0.kind == .text && $0.bytes > 10_000 }?.id

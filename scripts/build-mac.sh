@@ -16,7 +16,7 @@ cp "$bin/Copyferry" "$app/Contents/MacOS/"
 cp target/mac/release/copyferry "$app/Contents/Helpers/"
 cp mac/Resources/AppIcon.icns "$app/Contents/Resources/"
 cp mac/Resources/Info.plist "$app/Contents/"
-strip -x "$app/Contents/MacOS/Copyferry" "$app/Contents/Helpers/copyferry" 2>/dev/null
+strip -x "$app/Contents/MacOS/Copyferry" "$app/Contents/Helpers/copyferry"
 
 plist=$app/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Set CFBundleShortVersionString $version" \

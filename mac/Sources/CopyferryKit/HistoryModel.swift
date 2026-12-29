@@ -17,7 +17,13 @@ public final class HistoryModel {
         }
     }
     public private(set) var entries: [Entry] = []
-    public var selection: Int64?
+    public var selection: Int64? {
+        didSet {
+            if selection != confirming { confirming = nil }
+        }
+    }
+    /// The entry whose delete button was clicked once.
+    public private(set) var confirming: Int64?
     /// False until the first answer, when an empty list means nothing yet.
     public private(set) var isLoaded = false
     /// Why the history can't be shown or the latest action failed.
@@ -137,6 +143,8 @@ public final class HistoryModel {
     }
 
     public func copySelected() async -> Bool {
+        // Return may come before the answer to what was just typed.
+        await settled()
         guard let selection else { return false }
         return await copy(selection)
     }
@@ -152,6 +160,18 @@ public final class HistoryModel {
 
     public func delete(_ id: Int64) async {
         await act(.delete(id))
+    }
+
+    /// Deletes with the second click. The button is close to where a click
+    /// copies, and there is no undo.
+    public func clickDelete(_ id: Int64) async {
+        if confirming == id {
+            confirming = nil
+            await delete(id)
+        } else {
+            selection = id
+            confirming = id
+        }
     }
 
     @discardableResult

@@ -5,13 +5,12 @@ import AppKit
 enum Welcome {
     private static let key = "welcomed"
 
-    static func showOnce(replacesService: Bool, openSettings: () -> Void) {
+    static func showOnce(replacesService: Bool, openSettings: () -> Void) async {
         #if !FAKE
             guard !UserDefaults.standard.bool(forKey: key) else { return }
         #endif
         let (alert, login) = alert(replacesService: replacesService)
-        NSApp.activate()
-        let answer = alert.runModal()
+        let answer = await alert.ask()
         UserDefaults.standard.set(true, forKey: key)
         do {
             if login.state == .on {
@@ -21,7 +20,7 @@ enum Welcome {
             let alert = NSAlert()
             alert.messageText = "没有设置登录时启动"
             alert.informativeText = error.localizedDescription + "\n\n可以稍后在设置里重试。"
-            alert.runModal()
+            await alert.ask()
         }
         if answer == .alertSecondButtonReturn {
             openSettings()

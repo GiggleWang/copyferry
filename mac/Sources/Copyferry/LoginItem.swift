@@ -13,11 +13,14 @@ enum LoginItem {
     }
 
     static func set(_ on: Bool) throws {
-        if on {
-            try SMAppService.mainApp.register()
-        } else {
-            try SMAppService.mainApp.unregister()
-        }
+        // Test builds change nothing outside of their own directory.
+        #if !FAKE
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        #endif
     }
 
     static func openSystemSettings() {

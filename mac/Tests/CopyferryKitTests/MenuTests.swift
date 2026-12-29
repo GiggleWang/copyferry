@@ -66,10 +66,14 @@ struct MenuTests {
         #expect(state.menu(now: now).first == .note("没有运行"))
     }
 
-    @Test func aSystemThatAsksEachTimeIsExplained() {
-        let state = Overview.State(status: status(), asksEachTime: true)
-        #expect(state.menu(now: now).first == .allowAccess)
+    @Test func aSystemThatAsksOrRefusesIsExplained() {
+        var state = Overview.State(status: status(), access: .asks)
+        #expect(state.menu(now: now).first == .allowAccess(.asks))
         #expect(state.mood(now: now) == .recording)
+        state = Overview.State(status: status(clipboard: "不允许"), access: .denied)
+        #expect(state.menu(now: now).prefix(2) == [
+            .note("剪贴板不可用：不允许"), .allowAccess(.denied),
+        ])
     }
 }
 

@@ -7,19 +7,21 @@ private enum LoginService {
     static let file = URL.libraryDirectory.appending(path: "LaunchAgents/\(label).plist")
     static let domain = "gui/\(getuid())"
 
-    static func launchctl(_ arguments: String...) async {
+    /// Returns whether it succeeded.
+    @discardableResult
+    static func launchctl(_ arguments: String...) async -> Bool {
         let tool = Process()
         tool.executableURL = URL(filePath: "/bin/launchctl")
         tool.arguments = arguments
         tool.standardOutput = FileHandle.nullDevice
         tool.standardError = FileHandle.nullDevice
-        await withCheckedContinuation { done in
-            tool.terminationHandler = { _ in done.resume() }
+        return await withCheckedContinuation { done in
+            tool.terminationHandler = { done.resume(returning: $0.terminationStatus == 0) }
             do {
                 try tool.run()
             } catch {
                 tool.terminationHandler = nil
-                done.resume()
+                done.resume(returning: false)
             }
         }
     }
@@ -41,6 +43,10 @@ extension Takeover {
             startAgent: {
                 await LoginService.launchctl(
                     "bootstrap", LoginService.domain, LoginService.file.path)
+            },
+            isAgentRunning: {
+                await LoginService.launchctl(
+                    "print", "\(LoginService.domain)/\(LoginService.label)")
             },
             removeAgent: { try? FileManager.default.removeItem(at: LoginService.file) },
             wait: { try? await Task.sleep(for: .milliseconds(200)) }

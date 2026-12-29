@@ -142,6 +142,45 @@ struct WithCore {
         }
     }
 
+    /// Typing and pressing Return at once must not copy what was selected before.
+    @Test func returnWaitsForTheSearch() async throws {
+        try await with(["needle", "b", "c"]) { core in
+            let m = await model(core)
+            m.query = "needle"
+            #expect(await m.copySelected())
+            guard case .entries(let list) = try await core.send(.list(limit: 9)) else { return }
+            #expect(list.map(\.preview) == ["needle", "c", "b"])
+            m.query = "nothing"
+            #expect(await m.copySelected() == false)
+        }
+    }
+
+    @Test func deletingTakesTwoClicks() async throws {
+        try await with(["a", "b", "c"]) { core in
+            let m = await model(core)
+            let (c, b) = (m.entries[0].id, m.entries[1].id)
+            await m.clickDelete(c)
+            #expect(m.entries.count == 3 && m.confirming == c)
+            m.moveSelection(1)
+            #expect(m.confirming == nil, "looking at another entry is a no")
+            m.moveSelection(-1)
+            await m.clickDelete(c)
+            await m.clickDelete(c)
+            #expect(m.entries.map(\.preview) == ["b", "a"])
+            #expect(m.selection == b && m.confirming == nil)
+        }
+    }
+
+    @Test func aSecondCoreOnTheSameDataIsRecognised() async throws {
+        try await with([]) { core in
+            let error = #expect(throws: CoreError.self) {
+                try core.startFake(dir: URL(filePath: "/tmp"), items: [])
+            }
+            #expect(error?.isAlreadyRunning == true)
+            #expect(!CoreError(message: "磁盘已满").isAlreadyRunning)
+        }
+    }
+
     @Test func quickTypingEndsWithTheLastQuery() async throws {
         try await with((0..<200).map { "item \($0)" }) { core in
             let m = await model(core)

@@ -13,13 +13,17 @@ struct PreviewPane: View {
         case missing
     }
 
-    /// Kept together, so the details never belong to another entry.
     @State private var shown: (id: Int64, content: Content)?
+
+    /// Never what another entry left behind: Return copies this one.
+    private var current: Content? {
+        shown?.id == entry?.id ? shown?.content : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Group {
-                switch shown?.content {
+                switch current {
                 case .text(let text): FullText(text: text)
                 case .image(let image):
                     Image(decorative: image, scale: 2).resizable().scaledToFit()
@@ -45,7 +49,7 @@ struct PreviewPane: View {
             return
         }
         // Passing by with the arrow keys should not read every large image.
-        if shown != nil {
+        if shown != nil, entry.kind == .image {
             try? await Task.sleep(for: .milliseconds(60))
         }
         if Task.isCancelled { return }

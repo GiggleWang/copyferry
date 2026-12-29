@@ -5,6 +5,13 @@ import Foundation
 public struct CoreError: LocalizedError, Equatable {
     public let message: String
     public var errorDescription: String? { message }
+
+    public init(message: String) {
+        self.message = message
+    }
+
+    /// Another program uses the same history.
+    public var isAlreadyRunning: Bool { message == "copyferry 已在运行" }
 }
 
 /// The Rust core. It exists once per process.

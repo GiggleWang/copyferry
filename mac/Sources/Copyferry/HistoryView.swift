@@ -7,7 +7,7 @@ struct HistoryView: View {
     let close: () -> Void
     /// Counts key presses, because only those should scroll the list.
     @State private var moves = 0
-    @State private var mouse = NSEvent.mouseLocation
+    @State private var mouse = Mouse()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,8 +58,7 @@ struct HistoryView: View {
                         .onTapGesture { copy(entry.id) }
                         .onContinuousHover { phase in
                             // Scrolling moves rows under a resting mouse. Ignore that.
-                            if case .active = phase, NSEvent.mouseLocation != mouse {
-                                mouse = NSEvent.mouseLocation
+                            if case .active = phase, mouse.hasMoved() {
                                 model.selection = entry.id
                             }
                         }
@@ -135,6 +134,16 @@ struct HistoryView: View {
     }
 }
 
+/// An object, because a change must not draw the list again.
+private final class Mouse {
+    private var place = NSEvent.mouseLocation
+
+    func hasMoved() -> Bool {
+        defer { place = NSEvent.mouseLocation }
+        return place != NSEvent.mouseLocation
+    }
+}
+
 private struct Row: View {
     let entry: Entry
     let isSelected: Bool
@@ -154,7 +163,20 @@ private struct Row: View {
                 button(
                     entry.pinned ? "pin.slash" : "pin", entry.pinned ? "取消置顶" : "置顶"
                 ) { await model.togglePin(entry.id) }
-                button("trash", "删除") { await model.delete(entry.id) }
+                if model.confirming == entry.id {
+                    Button {
+                        Task { await model.clickDelete(entry.id) }
+                    } label: {
+                        Text("确认删除").font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7).frame(height: 20)
+                            .background(.red, in: .rect(cornerRadius: 5))
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    button("trash", "删除") { await model.clickDelete(entry.id) }
+                }
             } else if entry.pinned {
                 Image(systemName: "pin.fill").font(.system(size: 10)).foregroundStyle(.secondary)
             } else {

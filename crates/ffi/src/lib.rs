@@ -25,6 +25,7 @@ static CORE: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Options {
     dir: Option<PathBuf>,
     #[cfg(feature = "test-util")]
@@ -245,6 +246,18 @@ mod fake {
             let _ = events.send(ClipEvent::Copied { content, app: None });
         }
         true
+    }
+}
+
+#[cfg(all(test, not(feature = "test-util")))]
+mod release_tests {
+    use super::*;
+
+    /// Nobody who asks for a fake clipboard may get the real one.
+    #[test]
+    fn fake_entries_are_refused() {
+        assert!(parse::<Options>(Some(r#"{"dir":null}"#)).is_ok());
+        assert!(parse::<Options>(Some(r#"{"dir":null,"fake":[]}"#)).is_err());
     }
 }
 
