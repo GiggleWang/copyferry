@@ -57,8 +57,12 @@ struct MenuTests {
         link.trouble = "要更新"
         #expect(state().mood(now: now) == .apart)
         #expect(state().menu(now: now).prefix(2) == [.note("desk · 未连接"), .note("要更新")])
-        link.settings.text = false
+        link.settings = settings.switched
         #expect(state().mood(now: now) == .recording, "nothing is expected")
+        #expect(sync()?.0 == false && sync()?.1 == settings, "as before")
+        // On means that something is shared.
+        link.settings = settings
+        link.settings.text = false
         #expect(sync()?.0 == false && sync()?.1.text == true && sync()?.1.images == true)
 
         // Without a partner there is nothing to say, except about trouble.

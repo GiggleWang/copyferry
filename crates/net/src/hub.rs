@@ -79,9 +79,17 @@ pub enum Command {
     Stop,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Outside,
+    /// We dialled the paired computer.
+    Dialled,
+    /// We dialled for this attempt to join.
+    Joining(u64),
+}
+
 enum Event {
-    /// A connection from outside or, with a ground, the end of a dial.
-    Arrived(Ground, EndpointId, Result<Box<Session>, Failure>, bool),
+    Arrived(Ground, EndpointId, Result<Box<Session>, Failure>, Origin),
     Said(u64, Message),
     Ended(u64, Option<u32>),
     /// The addresses of an endpoint, or those of this computer.
@@ -112,6 +120,7 @@ struct Live {
 
 /// Entering a code of the other computer.
 struct Joining {
+    number: u64,
     code: Code,
     reply: Sender<Reply>,
     until: Instant,
@@ -146,11 +155,15 @@ pub struct Hub {
     active: Option<u64>,
     chooser: Chooser,
     peer: Option<Peer>,
+    /// Until when others may reach us without a partner, to become one.
+    open_until: Option<Instant>,
     /// What it said about itself last.
     theirs: Option<About>,
     settings: LinkSettings,
     joining: Option<Joining>,
     outgoing: Option<Outgoing>,
+    /// The status as of the last announcement.
+    announced: LinkStatus,
     /// Why an endpoint could not be opened.
     blocked: Option<String>,
     /// What the other computer said when it turned us away.
@@ -197,10 +210,11 @@ impl Hub {
         let settings = inlet.settings();
         let about = About {
             name: options.name,
-            text: settings.text,
-            images: settings.images,
+            text: settings.shares(Kind::Text),
+            images: settings.shares(Kind::Image),
             ..nobody()
         };
+        let accepts = (about.text, about.images);
         let gate = Gate {
             peer: peer.as_ref().and_then(id_of),
             offer: None,
@@ -215,7 +229,7 @@ impl Hub {
             status,
             desk,
             gate: Arc::new(Mutex::new(gate)),
-            accepts: Arc::new(Mutex::new((settings.text, settings.images))),
+            accepts: Arc::new(Mutex::new(accepts)),
             newcomers: Arc::new(Semaphore::new(MAX_NEWCOMERS)),
             // Replaced when it runs.
             events: mpsc::channel(1).0,
@@ -225,10 +239,12 @@ impl Hub {
             active: None,
             chooser: Chooser::default(),
             peer,
+            open_until: None,
             theirs: None,
             settings,
             joining: None,
             outgoing: None,
+            announced: LinkStatus::default(),
             blocked: None,
             turned_away: None,
             missing: None,
@@ -257,6 +273,7 @@ impl Hub {
                         if let Some(offer) = &mut lock(&self.gate).offer {
                             offer.age();
                         }
+                        self.open_until = Some(Instant::now());
                         let _ = done.send(());
                     }
                 },
@@ -277,9 +294,13 @@ impl Hub {
                 } => self.look_around().await,
                 () = sleep_until(wake.into()) => {}
             }
+            let unused = self.peer.is_none() && self.grounds().is_empty();
+            if unused && !self.posts.is_empty() {
+                self.look_around().await;
+            }
             if self.looked.elapsed() >= self.pace.look {
                 self.looked = Instant::now();
-                let grounds = self.surroundings.grounds();
+                let grounds = self.grounds();
                 let same = grounds.len() == self.posts.len()
                     && self.posts.iter().all(|p| grounds.contains(&p.ground));
                 if !same {
@@ -288,6 +309,26 @@ impl Hub {
             }
         }
         self.leave().await;
+    }
+
+    /// Where to have endpoints now. Nowhere without a partner, so that this
+    /// computer can't be reached and the public server hears nothing.
+    fn grounds(&self) -> Vec<Ground> {
+        let pairing = self.open_until.is_some_and(|t| Instant::now() < t);
+        if self.peer.is_some() || pairing {
+            self.surroundings.grounds()
+        } else {
+            vec![]
+        }
+    }
+
+    /// Opens the endpoints for pairing if they are not.
+    async fn open_for(&mut self, time: Duration) {
+        let until = Instant::now() + time;
+        self.open_until = Some(self.open_until.map_or(until, |t| t.max(until)));
+        if self.posts.is_empty() {
+            self.look_around().await;
+        }
     }
 
     async fn leave(mut self) {
@@ -316,7 +357,7 @@ impl Hub {
     /// connected to now, and tries everything again.
     async fn look_around(&mut self) {
         self.looked = Instant::now();
-        let grounds = self.surroundings.grounds();
+        let grounds = self.grounds();
         let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.posts)
             .into_iter()
             .partition(|p| grounds.contains(&p.ground) && p.reach == self.reach(&p.ground));
@@ -374,7 +415,9 @@ impl Hub {
                     drop(place);
                     if let Some((id, result)) = result {
                         let result = result.map(Box::new);
-                        let _ = events.send(Event::Arrived(at, id, result, false)).await;
+                        let _ = events
+                            .send(Event::Arrived(at, id, result, Origin::Outside))
+                            .await;
                     }
                 });
             }
@@ -411,15 +454,17 @@ impl Hub {
                 addresses.extend(at);
             }
         }
-        *lock(&self.accepts) = (self.settings.text, self.settings.images);
+        let text = self.settings.shares(Kind::Text);
+        let images = self.settings.shares(Kind::Image);
+        *lock(&self.accepts) = (text, images);
         let about = {
             let mut gate = lock(&self.gate);
             let about = About {
                 addresses,
                 direct,
                 relay,
-                text: self.settings.text,
-                images: self.settings.images,
+                text,
+                images,
                 ..gate.about.clone()
             };
             if about == gate.about {
@@ -466,15 +511,19 @@ impl Hub {
         (!all.is_empty() || findable).then(|| EndpointAddr::from_parts(id, all))
     }
 
-    fn dial(&self, post: &Post, to: EndpointAddr, secret: Option<Secret>) {
+    fn dial(&self, post: &Post, to: EndpointAddr, joining: Option<(u64, Secret)>) {
         let (events, ground) = (self.events.clone(), post.ground.clone());
         let about = lock(&self.gate).about.clone();
         let endpoint = post.endpoint.clone();
         tokio::spawn(async move {
             let id = to.id;
+            let secret = joining.map(|(_, secret)| secret);
+            let origin = joining.map_or(Origin::Dialled, |(n, _)| Origin::Joining(n));
             let result = session::dial(endpoint, to, secret, about).await;
             let result = result.map(Box::new);
-            let _ = events.send(Event::Arrived(ground, id, result, true)).await;
+            let _ = events
+                .send(Event::Arrived(ground, id, result, origin))
+                .await;
         });
     }
 
@@ -531,6 +580,11 @@ impl Hub {
                 wake = wake.min(j.until);
             }
         }
+        if let Some(at) = self.open_until.filter(|_| self.peer.is_none())
+            && !self.posts.is_empty()
+        {
+            wake = wake.min(at);
+        }
         if let Some(at) = self.missing {
             let mention = at + self.pace.wish;
             if now < mention {
@@ -545,7 +599,7 @@ impl Hub {
             let why = if j.refused {
                 "配对码已失效，请在另一台电脑上重新生成"
             } else {
-                "连不上另一台电脑。请确认它已开机、联网，并且 copyferry 正在运行，然后重试"
+                "连不上另一台电脑。请确认它已联网、copyferry 正在运行，并且配对码是 10 分钟内生成的"
             };
             let _ = j.reply.send(Reply::Error(why.into()));
         }
@@ -553,12 +607,12 @@ impl Hub {
 
     fn hear(&mut self, event: Event) {
         match event {
-            Event::Arrived(ground, id, result, dialled) => {
-                if dialled {
-                    self.end_of_dial(&ground, id, result.as_ref().err().copied());
-                }
+            Event::Arrived(ground, id, result, origin) => {
+                self.end_of_dial(&ground, origin, result.as_ref().err().copied());
                 match result {
-                    Ok(session) => self.welcome(ground, id, *session, dialled),
+                    Ok(session) => {
+                        self.welcome(ground, id, *session, origin != Origin::Outside);
+                    }
                     Err(failure) => self.explain(id, failure),
                 }
             }
@@ -575,16 +629,20 @@ impl Hub {
         }
     }
 
-    fn end_of_dial(&mut self, ground: &Ground, id: EndpointId, failure: Option<Failure>) {
-        if let Some(j) = &mut self.joining
-            && j.code.id == id
-        {
-            j.waiting_for = j.waiting_for.saturating_sub(1);
-            j.refused |= failure == Some(Failure::Refused);
-            return;
-        }
-        if let Some(post) = self.posts.iter_mut().find(|p| p.ground == *ground) {
-            post.dialling = false;
+    fn end_of_dial(&mut self, ground: &Ground, origin: Origin, failure: Option<Failure>) {
+        match origin {
+            Origin::Outside => {}
+            Origin::Dialled => {
+                if let Some(post) = self.posts.iter_mut().find(|p| p.ground == *ground) {
+                    post.dialling = false;
+                }
+            }
+            Origin::Joining(n) => {
+                if let Some(j) = self.joining.as_mut().filter(|j| j.number == n) {
+                    j.waiting_for = j.waiting_for.saturating_sub(1);
+                    j.refused |= failure == Some(Failure::Refused);
+                }
+            }
         }
     }
 
@@ -616,8 +674,14 @@ impl Hub {
         let known = self.peer.as_ref().and_then(id_of) == Some(id);
         // Things may have changed while it introduced itself.
         let in_place = self.posts.iter().any(|p| p.ground == ground);
-        if !(known || joined || s.joins) || !in_place {
-            end(&s.conn, close::REFUSED, b"");
+        let invited = known || joined || s.joins;
+        if !invited || !in_place {
+            let why = if invited {
+                close::LEAVING
+            } else {
+                close::REFUSED
+            };
+            end(&s.conn, why, b"");
             return;
         }
         if joined || s.joins {
@@ -793,6 +857,7 @@ impl Hub {
         }
         lock(&self.gate).peer = peer.as_ref().and_then(id_of);
         self.peer = peer;
+        self.open_until = None;
         for post in &mut self.posts {
             post.attempts = 0;
             post.next = Instant::now();
@@ -803,7 +868,7 @@ impl Hub {
     async fn answer(&mut self, request: LinkRequest, reply: Sender<Reply>) {
         let now = match request {
             LinkRequest::PairCode => self.offer().await,
-            LinkRequest::Pair { code } => match self.join(&code, &reply) {
+            LinkRequest::Pair { code } => match self.join(&code, &reply).await {
                 Ok(()) => return,
                 Err(e) => Reply::Error(e),
             },
@@ -826,6 +891,7 @@ impl Hub {
     }
 
     async fn offer(&mut self) -> Reply {
+        self.open_for(session::OFFER).await;
         if self.posts.is_empty() {
             return Reply::Error("没有可用的网络，请先连接网络".into());
         }
@@ -846,7 +912,7 @@ impl Hub {
         Reply::Text(code.to_text())
     }
 
-    fn join(&mut self, code: &str, reply: &Sender<Reply>) -> Result<(), String> {
+    async fn join(&mut self, code: &str, reply: &Sender<Reply>) -> Result<(), String> {
         let code = Code::parse(code).map_err(|e| e.to_string())?;
         if code.id == self.key.public() {
             return Err("这是这台电脑自己的配对码，请在另一台电脑上使用".into());
@@ -854,6 +920,7 @@ impl Hub {
         if self.joining.is_some() {
             return Err("正在配对，请稍候".into());
         }
+        self.open_for(JOIN).await;
         let ways = self.posts.iter();
         let ways: Vec<_> = ways
             .filter_map(|p| Some((p, self.targets(p, Some(&code))?)))
@@ -862,10 +929,13 @@ impl Hub {
             return Err("没有可用的网络能连到另一台电脑".into());
         }
         let waiting_for = ways.len();
+        self.next_id += 1;
+        let number = self.next_id;
         for (post, to) in ways {
-            self.dial(post, to, Some(code.secret));
+            self.dial(post, to, Some((number, code.secret)));
         }
         self.joining = Some(Joining {
+            number,
             code,
             reply: reply.clone(),
             until: Instant::now() + JOIN,
@@ -921,11 +991,12 @@ impl Hub {
         let Some(l) = self.live.iter_mut().find(|l| Some(l.id) == self.active) else {
             return Some(deadline);
         };
-        let wanted = match o.copy.content.kind() {
-            Kind::Text => self.theirs.as_ref().is_none_or(|t| t.text) && self.settings.text,
-            Kind::Image => self.theirs.as_ref().is_none_or(|t| t.images) && self.settings.images,
-        };
-        if !wanted {
+        let kind = o.copy.content.kind();
+        let taken = self.theirs.as_ref().is_none_or(|t| match kind {
+            Kind::Text => t.text,
+            Kind::Image => t.images,
+        });
+        if !taken || !self.settings.shares(kind) {
             self.give_up_copy();
             return None;
         }
@@ -978,12 +1049,8 @@ impl Hub {
             settings: self.settings.clone(),
             trouble,
         };
-        let differs = {
-            let mut shown = lock(&self.status);
-            let differs = is_news(&shown, &status);
-            *shown = status;
-            differs
-        };
+        let differs = take_news(&mut self.announced, &status);
+        *lock(&self.status) = status;
         if differs {
             self.inlet.changed();
         }
@@ -1060,6 +1127,15 @@ fn shown(c: &Candidate) -> ActiveLine {
     }
 }
 
+/// Compares with what was announced last, so that small steps add up.
+fn take_news(announced: &mut LinkStatus, new: &LinkStatus) -> bool {
+    let differs = is_news(announced, new);
+    if differs {
+        *announced = new.clone();
+    }
+    differs
+}
+
 /// Small changes of the delay are not worth waking up everyone who watches.
 fn is_news(old: &LinkStatus, new: &LinkStatus) -> bool {
     let delay = |s: &LinkStatus| s.active.as_ref().and_then(|a| a.rtt_ms).unwrap_or(0);
@@ -1099,5 +1175,82 @@ mod tests {
         assert!(is_news(&status(4, false), &status(40, false)));
         assert!(is_news(&status(4, false), &status(4, true)));
         assert!(is_news(&LinkStatus::default(), &status(4, false)));
+
+        // Many small steps are a real change too.
+        let mut announced = LinkStatus::default();
+        let steps = (20..400).step_by(5);
+        let told = steps.filter(|ms| take_news(&mut announced, &status(*ms, false)));
+        let told: Vec<u32> = told.collect();
+        assert!((4..12).contains(&told.len()), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dial_from_before_is_not_one_for_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = copyferry_core::service::Service::start(
+            dir.path(),
+            copyferry_core::protocol::Host::Daemon,
+            Box::new(|_| Box::new(copyferry_core::clipboard::FakeClipboard::default())),
+            || {},
+        )
+        .unwrap();
+        let options = Options {
+            public: false,
+            surroundings: Box::new(Nowhere),
+            ..Options::new("x".into())
+        };
+        let mut hub = Hub::new(
+            SecretKey::from_bytes(&[1; 32]),
+            service.inlet(),
+            options,
+            Arc::default(),
+            Arc::default(),
+        );
+        let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ground = Ground::Tunnel(at);
+        let endpoint = ground::open(&ground, &hub.key, &Reach::Given)
+            .await
+            .unwrap();
+        let mut post = hub.man(ground.clone(), endpoint, Reach::Given);
+        post.dialling = true;
+        hub.posts.push(post);
+        let other = SecretKey::from_bytes(&[2; 32]).public();
+        let (reply, answer) = std::sync::mpsc::channel();
+        hub.joining = Some(Joining {
+            number: 1,
+            code: Code {
+                id: other,
+                secret: [0; 16],
+                addresses: vec![],
+                direct: vec![],
+                relay: None,
+            },
+            reply,
+            until: Instant::now() + JOIN,
+            waiting_for: 1,
+            refused: false,
+        });
+        // It was refused, because the other computer has forgotten us.
+        hub.hear(Event::Arrived(
+            ground,
+            other,
+            Err(Failure::Refused),
+            Origin::Dialled,
+        ));
+        hub.act();
+        assert!(answer.try_recv().is_err(), "still trying");
+        assert!(!hub.posts[0].dialling, "it may dial again");
+    }
+
+    struct Nowhere;
+
+    impl Surroundings for Nowhere {
+        fn grounds(&self) -> Vec<Ground> {
+            vec![]
+        }
+
+        fn towards(&self, _: SocketAddr) -> Option<Ground> {
+            None
+        }
     }
 }

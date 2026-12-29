@@ -84,10 +84,8 @@ public final class Overview {
             lines += recent.isEmpty ? [.note("还没有记录")] : recent.map { .entry($0) }
             lines += [.separator, .history]
             if let link = status?.link, link.peer != nil {
-                let on = link.settings.isSyncing
-                var change = link.settings
-                (change.text, change.images) = (!on, !on)
-                lines.append(.sync(on: on, change: change))
+                let settings = link.settings
+                lines.append(.sync(on: settings.isSyncing, change: settings.switched))
             }
             switch pause(now: now) {
             case nil: lines.append(.pause)

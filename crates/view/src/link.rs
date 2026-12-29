@@ -32,7 +32,16 @@ pub fn summary(l: &LinkStatus) -> Option<String> {
 }
 
 pub fn is_syncing(s: &LinkSettings) -> bool {
-    s.text || s.images
+    s.on && (s.text || s.images)
+}
+
+/// Switches all of it off or on again, with the kinds chosen before.
+pub fn switched(mut s: LinkSettings) -> LinkSettings {
+    s.on = !is_syncing(&s);
+    if s.on && !(s.text || s.images) {
+        (s.text, s.images) = (true, true);
+    }
+    s
 }
 
 /// Whether something should work that does not.
@@ -122,6 +131,23 @@ pub(crate) mod tests {
         assert!(!is_apart(&l), "nothing is expected");
         assert_eq!(summary(&LinkStatus::default()), None);
         assert!(!is_apart(&LinkStatus::default()));
+    }
+
+    #[test]
+    fn the_switch_remembers_what_was_shared() {
+        let only_text = LinkSettings {
+            images: false,
+            ..LinkSettings::default()
+        };
+        let off = switched(only_text.clone());
+        assert!(!is_syncing(&off));
+        assert_eq!(switched(off), only_text);
+        // On means that something is shared.
+        let nothing = LinkSettings {
+            text: false,
+            ..only_text
+        };
+        assert_eq!(switched(nothing), LinkSettings::default());
     }
 
     #[test]

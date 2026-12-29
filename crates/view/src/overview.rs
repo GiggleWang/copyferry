@@ -139,14 +139,9 @@ impl State {
         lines.extend(self.recent.iter().cloned().map(Line::Entry));
         lines.extend([Line::Separator, Line::History]);
         if let Some(l) = self.link().filter(|l| l.peer.is_some()) {
-            let on = link::is_syncing(&l.settings);
             lines.push(Line::Sync {
-                on,
-                change: LinkSettings {
-                    text: !on,
-                    images: !on,
-                    ..l.settings.clone()
-                },
+                on: link::is_syncing(&l.settings),
+                change: link::switched(l.settings.clone()),
             });
         }
         lines.push(match self.paused_until(now) {
@@ -213,7 +208,7 @@ mod tests {
             found.unwrap()
         };
         let (on, off) = change(&menu);
-        assert!(on && !off.text && !off.images);
+        assert!(on && !off.on);
 
         // One kind is enough to count as on.
         let mut l = connected(Way::Tailscale);

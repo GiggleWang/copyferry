@@ -24,6 +24,7 @@ pub struct Devices {
     their_code: adw::EntryRow,
     // With one.
     peer: adw::ActionRow,
+    on: adw::SwitchRow,
     text: adw::SwitchRow,
     images: adw::SwitchRow,
     line: adw::ComboRow,
@@ -73,6 +74,7 @@ impl Devices {
             own_code: row("这台电脑的配对码"),
             their_code: entry("粘贴另一台电脑的配对码"),
             peer,
+            on: adw::SwitchRow::builder().title("同步剪贴板").build(),
             text: adw::SwitchRow::builder().title("同步文字").build(),
             images: adw::SwitchRow::builder().title("同步图片").build(),
             line: combo("线路"),
@@ -87,11 +89,12 @@ impl Devices {
         });
         this.own_code.set_subtitle(OWN_CODE);
         this.addresses.add_row(&this.new_address);
-        let rows: [&gtk::Widget; 10] = [
+        let rows: [&gtk::Widget; 11] = [
             this.trouble.upcast_ref(),
             this.own_code.upcast_ref(),
             this.their_code.upcast_ref(),
             this.peer.upcast_ref(),
+            this.on.upcast_ref(),
             this.text.upcast_ref(),
             this.images.upcast_ref(),
             this.line.upcast_ref(),
@@ -129,10 +132,11 @@ impl Devices {
         self.peer.add_suffix(&unpair);
         let act = self.on(|this| async move { this.unpair().await });
         unpair.connect_clicked(move |_| act());
-        for row in [&self.text, &self.images] {
+        for row in [&self.on, &self.text, &self.images] {
             let act = self.on(|this| async move {
+                let on = this.on.is_active();
                 let (text, images) = (this.text.is_active(), this.images.is_active());
-                let change = |s: &mut LinkSettings| (s.text, s.images) = (text, images);
+                let change = |s: &mut LinkSettings| (s.on, s.text, s.images) = (on, text, images);
                 this.change(change).await;
             });
             row.connect_active_notify(move |_| act());
@@ -195,8 +199,9 @@ impl Devices {
         ] {
             row.set_visible(!paired);
         }
-        let with_partner: [&gtk::Widget; 5] = [
+        let with_partner: [&gtk::Widget; 6] = [
             self.peer.upcast_ref(),
+            self.on.upcast_ref(),
             self.text.upcast_ref(),
             self.images.upcast_ref(),
             self.line.upcast_ref(),
@@ -210,6 +215,9 @@ impl Devices {
             self.own_code.set_subtitle(OWN_CODE);
         }
 
+        self.on.set_active(new.settings.on);
+        self.text.set_sensitive(new.settings.on);
+        self.images.set_sensitive(new.settings.on);
         self.text.set_active(new.settings.text);
         self.images.set_active(new.settings.images);
         let lines = choices(new);
@@ -301,7 +309,10 @@ impl Devices {
     }
 
     async fn offer(self: &Rc<Self>) {
+        // Takes a moment while the channel opens.
+        self.own_code.set_sensitive(false);
         let reply = request(LinkRequest::PairCode).await;
+        self.own_code.set_sensitive(true);
         if let Some(Reply::Text(code)) = self.report(reply) {
             copy_secret(&self.own_code, &code);
             self.own_code.set_subtitle(

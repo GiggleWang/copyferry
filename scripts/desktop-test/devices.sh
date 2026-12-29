@@ -27,10 +27,10 @@ sleep 0.5
 shot devices-paired
 
 # 同步图片 off
-at click 453 394
+at click 453 449
 until_ok 3 grep -q "^images = false" "$COPYFERRY_DIR/config.toml" && echo "ok: images are off"
 # The third line, which is the first of the partner's addresses.
-at click 440 451
+at click 440 506
 press Down Down Return
 until_ok 3 grep -q '^line = "127.0.0.1:2103' "$COPYFERRY_DIR/config.toml" && echo "ok: a line is chosen"
 until_ok 3 says 127.0.0.1
@@ -47,9 +47,10 @@ check "the end of the menu" '["打开剪贴板历史","同步剪贴板","暂停�
   "$(js 'return d.items(d.icon().menu).slice(-5).map(i => i.text)')"
 js 'd.icon().menu.close(); return 1' >/dev/null
 open_from_menu 同步剪贴板
-until_ok 3 grep -q "^text = false" "$COPYFERRY_DIR/config.toml" && echo "ok: switched off"
+until_ok 3 grep -q "^on = false" "$COPYFERRY_DIR/config.toml" && echo "ok: switched off"
 open_from_menu 同步剪贴板
-until_ok 3 grep -q "^images = true" "$COPYFERRY_DIR/config.toml" && echo "ok: switched on again, all of it"
+until_ok 3 grep -q "^on = true" "$COPYFERRY_DIR/config.toml" && echo "ok: switched on again"
+check "images stay off" 1 "$(grep -c "^images = false" "$COPYFERRY_DIR/config.toml")"
 
 # The other computer goes away.
 partner unpair >/dev/null

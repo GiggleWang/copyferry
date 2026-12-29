@@ -116,7 +116,7 @@
                 "link":{"peer":\(paired ? peer : "null"),"active":\(paired ? active : "null"),
                 "lines":[],"trouble":\(paired ? "null" : "\"对方取消了配对\""),
                 "settings":{"line":"auto","addresses":["10.0.0.7"],
-                "public_server":"default","text":true,"images":false}}}}
+                "public_server":"default","on":true,"text":true,"images":false}}}}
                 """
             return LinkModel { _ in
                 try JSONDecoder().decode(Reply.self, from: Data(json.utf8))

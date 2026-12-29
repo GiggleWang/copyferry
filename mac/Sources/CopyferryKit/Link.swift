@@ -47,13 +47,25 @@ public struct LinkSettings: Codable, Equatable, Sendable {
     public var addresses: [String]
     /// "default", "off", or an address.
     public var publicServer: String
+    /// Whether anything is shared at all.
+    public var on = true
     public var text: Bool
     public var images: Bool
 
-    public var isSyncing: Bool { text || images }
+    public var isSyncing: Bool { on && (text || images) }
+
+    /// Switches all of it off or on again, with the kinds chosen before.
+    public var switched: Self {
+        var new = self
+        new.on = !isSyncing
+        if new.on, !text, !images {
+            (new.text, new.images) = (true, true)
+        }
+        return new
+    }
 
     enum CodingKeys: String, CodingKey {
-        case line, addresses, text, images
+        case line, addresses, on, text, images
         case publicServer = "public_server"
     }
 }

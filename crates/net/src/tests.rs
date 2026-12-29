@@ -189,6 +189,10 @@ impl Computer {
         self.on().net.status()
     }
 
+    fn net_looks_around(&self) {
+        self.on().net.look_around();
+    }
+
     fn code(&self) -> String {
         match self.link(LinkRequest::PairCode) {
             Reply::Text(code) => code,
@@ -414,6 +418,13 @@ fn unpairing_while_the_other_side_is_away() {
     b.stop();
     assert!(a.link(LinkRequest::Unpair) == Reply::Done);
     b.start();
+    // Nobody listens there any more.
+    settle();
+    assert!(!b.connected() && b.status().peer.is_some());
+    // Until it is ready to be paired again. A dial that was under way keeps
+    // the usual port for a moment.
+    until("free", || UdpSocket::bind(a.place.at(1)).is_ok());
+    a.code();
     until("explained", || {
         b.status().trouble.is_some_and(|t| t.contains("重新配对"))
     });
@@ -481,6 +492,18 @@ impl Stranger {
             wire::read::<About>(&mut rx).await.unwrap();
             (tx, rx)
         })
+    }
+
+    /// Introduces itself and answers when asked whether it is there.
+    fn stay(&self, conn: &Connection) {
+        let (mut tx, mut rx) = self.enter(conn);
+        self.runtime.spawn(async move {
+            while let Some(message) = wire::read(&mut rx).await {
+                if matches!(message, Message::Ping) {
+                    wire::write(&mut tx, &Message::Pong).await;
+                }
+            }
+        });
     }
 
     fn send(&self, conn: &Connection, bytes: &[u8]) {
@@ -560,6 +583,10 @@ fn silent_strangers_do_not_keep_others_out() {
     assert!(silent.len() <= 8, "{}", silent.len());
     let gone = |c: &Connection| c.close_reason().is_some();
     until("sent away", || silent.iter().all(gone));
+    // A paired computer that is only slow must not be told to pair again.
+    for c in &silent {
+        assert_eq!(code_of(&c.close_reason().unwrap()), 0);
+    }
     assert!(b.pair(&code) == Reply::Done);
 }
 
@@ -593,7 +620,7 @@ fn damaged_content_costs_nothing_but_itself() {
     until("a is alone", || !a.connected());
     let evil = Stranger::new(b.key());
     let conn = evil.connect(&a, 1);
-    let _control = evil.enter(&conn);
+    evil.stay(&conn);
     until("a believes it", || a.connected());
 
     let clip = |seq: u64, kind: &str, size: u64, body: &[u8]| {
@@ -790,6 +817,38 @@ fn without_a_network_there_is_a_reason_and_later_a_connection() {
 }
 
 #[test]
+fn without_a_partner_nothing_is_open() {
+    let networks = Networks::default();
+    let a = Computer::new("a", &networks, &[CARD, 1]);
+    let b = Computer::new("b", &networks, &[CARD, 1]);
+    let open = |c: &Computer| {
+        let is_open = |n| UdpSocket::bind(c.place.at(n)).is_err();
+        [is_open(CARD), is_open(1)]
+    };
+    settle();
+    a.net_looks_around();
+    settle();
+    assert_eq!(open(&a), [false; 2]);
+    // A code that nobody uses.
+    a.code();
+    assert_eq!(open(&a), [true; 2]);
+    a.on().net.age_offer();
+    until("closed again", || open(&a) == [false; 2]);
+
+    assert!(b.pair(&a.code()) == Reply::Done);
+    until("paired", || a.connected());
+    a.on().net.age_offer();
+    settle();
+    assert_eq!((open(&a), open(&b)), ([true; 2], [true; 2]));
+    assert!(a.link(LinkRequest::Unpair) == Reply::Done);
+    until("closed", || {
+        open(&a) == [false; 2] && open(&b) == [false; 2]
+    });
+    let told = b.status().trouble;
+    assert!(told.is_some_and(|t| t.contains("取消")), "says why");
+}
+
+#[test]
 fn a_damaged_key_stops_only_the_channel() {
     let networks = Networks::default();
     let mut a = Computer::new("a", &networks, &[1]);
@@ -930,6 +989,23 @@ fn text_and_images_can_be_switched_off_on_either_side() {
     a.copy(&picture(70));
     until("image", || b.received().len() == 2);
     assert_eq!(b.received()[1], picture(70));
+}
+
+#[test]
+fn sync_can_be_switched_off_on_either_side() {
+    let (a, b) = paired(&[1]);
+    b.configure(|s| s.on = false);
+    settle();
+    a.copy_text("one");
+    b.copy_text("two");
+    settle();
+    a.copy(&picture(50));
+    settle();
+    assert!(a.received().is_empty() && b.received().is_empty());
+    b.configure(|s| s.on = true);
+    settle();
+    a.copy_text("three");
+    until("arrives", || b.received() == [text("three")]);
 }
 
 #[test]

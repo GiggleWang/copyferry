@@ -12,11 +12,12 @@ struct LinkTests {
         "active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},\
         "lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],\
         "settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],\
-        "public_server":"https://relay.example.com","text":true,"images":false},"trouble":null}
+        "public_server":"https://relay.example.com","on":false,"text":true,"images":false},\
+        "trouble":null}
         """
     static let configure = """
         {"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure",\
-        "op":"link","public_server":"https:\\/\\/relay.example.com","text":true}
+        "on":false,"op":"link","public_server":"https:\\/\\/relay.example.com","text":true}
         """
 
     static func parsed() throws -> LinkStatus {

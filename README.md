@@ -69,13 +69,17 @@ rm ~/.local/share/icons/hicolor/scalable/apps/io.github.gigglewang.copyferry.svg
 | 线路 | 说明 |
 |---|---|
 | 自动（默认） | 选延迟最低的，断了就换 |
-| 直连 | 通过网卡直接连接，不在同一个网络时打洞。数据不经过 Clash 等软件的虚拟网卡 |
+| 直连 | 通过网卡直接连接，不在同一个网络时打洞。设计上绕过 Clash 等软件的虚拟网卡，还没有在打开 TUN 时实测 |
 | Tailscale | 两台都登录了 Tailscale 时可用 |
 | 地址 | homescale 等其他网络的地址，会自动发现，也可以手动填写 |
 
 指定的线路不通时先用别的，恢复后切回。都不通时经过公共服务器中转，内容仍然是加密的，服务器看不到。
 
 公共服务器由 [iroh](https://www.iroh.computer) 项目提供，用于两台电脑首次找到对方和中转。它能看到两边的公网地址、公钥和连接时间。可以在设置里关闭或换成自己的。
+
+没有配对时不开放任何端口，也不连接公共服务器。生成配对码后开放 10 分钟，等待另一台连接。取消配对后，当时不在线的另一台只会显示「未连接」，需要在那台上也取消配对。
+
+直连还会请求路由器临时开放端口（UPnP 或 NAT-PMP），路由器不支持时没有影响。
 
 通道使用 UDP 47651（直连）和 47650（Tailscale 等虚拟网络），被占用时换成随机端口。两边会同时发起连接，所以防火墙通常不用改。一直只能中转时，可以在其中一台放行这两个端口。
 
@@ -153,6 +157,7 @@ ignored_apps = [
 line = "auto"             # auto、direct、tailscale 或一个地址
 addresses = []            # 对方的其他地址，通常不需要
 public_server = "default" # default、off 或 https:// 开头的地址
+on = true                 # 同步的总开关
 text = true
 images = true
 ```

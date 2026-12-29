@@ -8,6 +8,8 @@ public final class LinkModel {
     public private(set) var status: LinkStatus?
     public private(set) var problem: String?
     public private(set) var isPairing = false
+    /// A code is being made, which takes a moment while the channel opens.
+    public private(set) var isOffering = false
     private let ask: @Sendable (Request) async throws -> Reply
 
     public convenience init(core: Core = .shared) {
@@ -35,6 +37,8 @@ public final class LinkModel {
 
     /// A code for the other computer.
     public func offer() async -> String? {
+        isOffering = true
+        defer { isOffering = false }
         guard case .text(let code) = await act(.pairCode) else { return nil }
         return code
     }

@@ -8,7 +8,7 @@ use std::sync::Weak;
 
 use serde::{Deserialize, Serialize};
 
-use crate::content::Content;
+use crate::content::{Content, Kind};
 use crate::protocol::Reply;
 use crate::service::Shared;
 use crate::{Error, Result, now_ms};
@@ -50,8 +50,21 @@ pub struct LinkSettings {
     /// More addresses of the other computer, apart from those it tells.
     pub addresses: Vec<String>,
     pub public_server: PublicServer,
+    /// Whether anything is shared at all.
+    pub on: bool,
     pub text: bool,
     pub images: bool,
+}
+
+impl LinkSettings {
+    /// Whether this kind of content is shared.
+    pub fn shares(&self, kind: Kind) -> bool {
+        self.on
+            && match kind {
+                Kind::Text => self.text,
+                Kind::Image => self.images,
+            }
+    }
 }
 
 impl Default for LinkSettings {
@@ -60,6 +73,7 @@ impl Default for LinkSettings {
             line: Line::Auto,
             addresses: Vec::new(),
             public_server: PublicServer::Default,
+            on: true,
             text: true,
             images: true,
         }
@@ -255,10 +269,10 @@ mod tests {
     #[test]
     fn speaks_like_the_mac_app() {
         // The same texts are in mac/Tests/CopyferryKitTests/LinkTests.swift.
-        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","text":true,"images":false},"trouble":null}"#;
+        let status = r#"{"peer":{"id":"x","name":"desk","addresses":["100.64.0.1:47650","10.88.0.1:47650","[fd00::1]:47650","127.0.0.1:9"],"direct":[],"relay":null},"active":{"line":"10.88.0.1","relayed":true,"rtt_ms":5},"lines":[{"line":"10.88.0.1","relayed":true,"rtt_ms":5}],"settings":{"line":"10.0.0.7","addresses":["10.88.0.1"],"public_server":"https://relay.example.com","on":false,"text":true,"images":false},"trouble":null}"#;
         let parsed: LinkStatus = serde_json::from_str(status).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), status);
-        let configure = r#"{"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure","op":"link","public_server":"https:\/\/relay.example.com","text":true}"#;
+        let configure = r#"{"addresses":["10.88.0.1"],"images":false,"line":"10.0.0.7","link":"configure","on":false,"op":"link","public_server":"https:\/\/relay.example.com","text":true}"#;
         let request: crate::protocol::Request = serde_json::from_str(configure).unwrap();
         let expected = LinkRequest::Configure(parsed.settings);
         assert!(request == crate::protocol::Request::Link(expected));

@@ -15,7 +15,7 @@ use crate::wire::{self, About, Hello, Lines, close};
 const INTRODUCTION: Duration = Duration::from_secs(5);
 /// Computers that are switched off do not answer at all.
 const DIAL: Duration = Duration::from_secs(10);
-const OFFER: Duration = Duration::from_secs(10 * 60);
+pub const OFFER: Duration = Duration::from_secs(10 * 60);
 
 /// Two computers that have introduced themselves.
 pub struct Session {
@@ -190,7 +190,8 @@ pub async fn receive(
         Some((tx, rx, hello))
     };
     let Ok(Some((mut tx, mut rx, hello))) = timeout(INTRODUCTION, hello).await else {
-        refuse();
+        // Not a refusal: a paired computer may just be slow.
+        end(&conn, close::LEAVING, b"");
         return None;
     };
     let entry = lock(&gate).admit(id, hello.secret.as_ref(), Instant::now());

@@ -46,7 +46,11 @@ struct DevicesSection: View {
 
     @ViewBuilder private var pairing: some View {
         LabeledContent {
-            Button("生成并复制") { offer() }
+            if model.isOffering {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("生成并复制") { offer() }
+            }
         } label: {
             Text("这台电脑的配对码")
             Text(
@@ -102,8 +106,9 @@ struct DevicesSection: View {
             Text(peer.name)
             Text(status.state)
         }
-        toggle("同步文字", status, \.text)
-        toggle("同步图片", status, \.images)
+        toggle("同步剪贴板", status, \.on)
+        toggle("同步文字", status, \.text).disabled(!status.settings.on)
+        toggle("同步图片", status, \.images).disabled(!status.settings.on)
         Picker("线路", selection: setting(status, \.line)) {
             ForEach(status.choices, id: \.self) { Text($0.wording).tag($0) }
         }
