@@ -6,7 +6,7 @@ Mac 和 Linux 的剪贴板历史工具。Mac 上是菜单栏软件，Linux 上�
 
 ## Mac 软件
 
-需要 Xcode 和 [Rust](https://rustup.rs) 1.89 或更新版本。
+需要 Xcode 和 [Rust](https://rustup.rs) 1.91 或更新版本。
 
 ```sh
 scripts/build-mac.sh         # 生成 dist/copyferry.app
@@ -29,7 +29,7 @@ macOS 可能会询问是否允许读取剪贴板。允许后如果仍然每次�
 
 ## Linux 软件
 
-需要 [Rust](https://rustup.rs) 1.89 或更新版本、gcc、GTK 4.12 和 libadwaita 1.5 或更新版本，以及 X11 或带 Xwayland 的 Wayland 桌面。Ubuntu 24.04 起的默认桌面满足后面这些要求。
+需要 [Rust](https://rustup.rs) 1.91 或更新版本、gcc、GTK 4.12 和 libadwaita 1.5 或更新版本，以及 X11 或带 Xwayland 的 Wayland 桌面。Ubuntu 24.04 起的默认桌面满足后面这些要求。
 
 ```sh
 scripts/install-linux.sh     # 编译并安装到 ~/.local，不需要 sudo

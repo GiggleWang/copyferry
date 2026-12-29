@@ -23,7 +23,7 @@ pub(crate) fn private_file(path: &Path, truncate: bool) -> Result<File> {
 }
 
 /// Replaces a file in one step, so readers never see half of it.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
     let tmp = Path::new(&name);

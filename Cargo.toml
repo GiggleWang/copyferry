@@ -1,13 +1,13 @@
 [workspace]
 members = ["crates/*"]
 # Everything but the windows for Linux, which need the GTK development files.
-default-members = ["crates/cli", "crates/core", "crates/ffi", "crates/view"]
+default-members = ["crates/cli", "crates/core", "crates/ffi", "crates/net", "crates/view"]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 publish = false
 
 [workspace.dependencies]

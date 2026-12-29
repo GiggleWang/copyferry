@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_private;
 use crate::history::Limits;
+use crate::link::{LinkSettings, Peer};
 use crate::protocol::Settings;
 use crate::{Error, Result};
 
@@ -22,6 +23,10 @@ pub struct Config {
     pub ignored_apps: Vec<String>,
     /// Unix milliseconds. `i64::MAX` means until resumed.
     pub paused_until: Option<i64>,
+    // Tables come last in TOML.
+    pub sync: LinkSettings,
+    /// The other computer.
+    pub peer: Option<Peer>,
 }
 
 impl Default for Config {
@@ -40,6 +45,8 @@ impl Default for Config {
             .map(String::from)
             .to_vec(),
             paused_until: None,
+            sync: LinkSettings::default(),
+            peer: None,
         }
     }
 }
@@ -111,6 +118,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::Line;
 
     #[test]
     fn config_defaults_and_round_trip() {
@@ -153,6 +161,23 @@ mod tests {
         let c = Config::load(d.path()).unwrap();
         assert_eq!((c.retention_days, c.max_entries), (30, 500));
         assert_eq!(c.ignored_apps.len(), 5);
+    }
+
+    #[test]
+    fn wrong_link_settings_are_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |s: &str| std::fs::write(d.path().join("config.toml"), s).unwrap();
+        for bad in ["line = 'fast'", "public_server = 'http://a'"] {
+            write(&format!("[sync]\n{bad}\n"));
+            assert!(
+                matches!(Config::load(d.path()), Err(Error::Config(_))),
+                "{bad}"
+            );
+        }
+        write("[sync]\nline = '10.88.0.1'\n");
+        let c = Config::load(d.path()).unwrap();
+        assert_eq!(c.sync.line, Line::Address("10.88.0.1".into()));
+        assert!(c.sync.text && c.peer.is_none());
     }
 
     #[test]

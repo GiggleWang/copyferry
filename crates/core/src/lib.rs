@@ -4,9 +4,10 @@ pub mod clipboard;
 pub mod config;
 pub mod content;
 pub mod engine;
-mod fsutil;
+pub mod fsutil;
 pub mod history;
 pub mod ipc;
+pub mod link;
 pub mod protocol;
 pub mod service;
 

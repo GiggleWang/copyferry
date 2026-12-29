@@ -151,6 +151,7 @@ mod tests {
             stats: Stats::default(),
             notice: None,
             host: Default::default(),
+            link: None,
         }
     }
 

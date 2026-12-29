@@ -356,6 +356,7 @@ mod tests {
             stats: Stats::default(),
             notice: Some("很长".repeat(40)),
             host: Default::default(),
+            link: None,
         };
         let state = State {
             status: Some(status),

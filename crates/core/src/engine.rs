@@ -1,6 +1,7 @@
 //! Turns clipboard events into history and answers clients.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::{Engine as _, prelude::BASE64_STANDARD as BASE64};
 
@@ -9,7 +10,10 @@ use crate::clipboard::{ClipEvent, Clipboard};
 use crate::config::Config;
 use crate::content::{Content, Skip};
 use crate::history::{History, Limits};
+use crate::link::{Link, LinkRequest, LinkSettings, Peer, Ticket};
 use crate::protocol::{Host, Reply, Request, Status};
+
+pub(crate) const NO_LINK: &str = "同步功能没有启动";
 
 const HOUR: i64 = 60 * 60 * 1000;
 /// A larger step between two looks at the clock is a jump, or a long sleep.
@@ -23,6 +27,7 @@ const OWN_WRITE_WINDOW: i64 = 2000;
 pub struct Engine {
     /// Reported in the status.
     pub host: Host,
+    pub link: Option<Arc<dyn Link>>,
     dir: PathBuf,
     device: String,
     clipboard: Box<dyn Clipboard>,
@@ -33,6 +38,8 @@ pub struct Engine {
     /// About the latest copy. Cleared by the next one that is recorded.
     notice: Option<String>,
     own_write: Option<([u8; 32], i64)>,
+    /// Counts what others put on the clipboard, recorded or not.
+    copies: u64,
     revision: u64,
     last_prune: i64,
     last_seen: i64,
@@ -52,6 +59,7 @@ impl Engine {
         history.prune(&without_age(config.limits()), now)?;
         Ok(Self {
             host: Host::default(),
+            link: None,
             dir: dir.to_owned(),
             device,
             clipboard,
@@ -60,6 +68,7 @@ impl Engine {
             trouble: Some("正在连接".into()),
             notice: None,
             own_write: None,
+            copies: 0,
             revision: 0,
             last_prune: i64::MIN,
             last_seen: now,
@@ -78,6 +87,7 @@ impl Engine {
             ClipEvent::Available => self.trouble = None,
             ClipEvent::Unavailable(why) => self.trouble = Some(why),
             ClipEvent::Skipped(why) => {
+                self.copies += 1;
                 let notice = match why {
                     Skip::TooLarge => "内容过大，未记录",
                     Skip::TimedOut => "来源应用没有及时给出内容，未记录",
@@ -89,19 +99,76 @@ impl Engine {
                 self.notice = Some(notice.into());
             }
             ClipEvent::Copied { content, app } => {
-                if self.config.paused(now)
-                    || app.is_some_and(|a| self.is_ignored(&a))
-                    || self.is_own_write(&content, now)
-                {
+                if self.is_own_write(&content, now) {
                     return;
                 }
+                self.copies += 1;
+                if self.config.paused(now) || app.is_some_and(|a| self.is_ignored(&a)) {
+                    return;
+                }
+                self.send(&content);
                 self.notice = self
-                    .record(&content, now)
+                    .record(&content, &self.device.clone(), now)
                     .err()
                     .map(|e| format!("未能记录：{e}"));
             }
         }
         self.revision += 1;
+    }
+
+    /// Before content arrives. `None` while paused.
+    pub fn begin(&self, now: i64) -> Option<Ticket> {
+        (!self.config.paused(now)).then_some(Ticket(self.copies))
+    }
+
+    /// Takes content from the other computer, unless something newer was
+    /// copied here since `ticket`.
+    pub fn deliver(&mut self, ticket: Ticket, content: &Content, source: &str, now: i64) -> bool {
+        if ticket.0 != self.copies || self.config.paused(now) {
+            return false;
+        }
+        // Without a desktop, it is still worth keeping.
+        let _ = self.write(content, now);
+        self.notice = self
+            .record(content, source, now)
+            .err()
+            .map(|e| format!("未能记录：{e}"));
+        self.revision += 1;
+        true
+    }
+
+    pub fn link_changed(&mut self) {
+        self.revision += 1;
+    }
+
+    pub fn link_settings(&self) -> LinkSettings {
+        self.config.sync.clone()
+    }
+
+    pub fn peer(&self) -> Option<Peer> {
+        self.config.peer.clone()
+    }
+
+    pub fn set_peer(&mut self, peer: Option<Peer>) -> Result<()> {
+        self.change_config(|c| c.peer = peer)?;
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn send(&self, content: &Content) {
+        if let Some(link) = &self.link {
+            link.copied(content);
+        }
+    }
+
+    fn write(&mut self, content: &Content, now: i64) -> Result<()> {
+        // Set first: the clipboard may report the write immediately.
+        self.own_write = Some((content.digest(), now));
+        let result = self.clipboard.write(content);
+        if result.is_err() {
+            self.own_write = None;
+        }
+        result
     }
 
     pub fn handle(&mut self, r: Request, now: i64) -> Reply {
@@ -140,8 +207,8 @@ impl Engine {
         self.revision += 1;
     }
 
-    fn record(&mut self, content: &Content, now: i64) -> Result<()> {
-        self.history.record(content, &self.device, now)?;
+    fn record(&mut self, content: &Content, source: &str, now: i64) -> Result<()> {
+        self.history.record(content, source, now)?;
         self.history.prune(&self.limits(now), now)?;
         Ok(())
     }
@@ -191,13 +258,12 @@ impl Engine {
             Request::Copy { id } => match self.history.content(id)? {
                 None => missing(id),
                 Some(content) => {
-                    // Set first: the clipboard may report the write immediately.
-                    self.own_write = Some((content.digest(), now));
-                    if let Err(e) = self.clipboard.write(&content) {
-                        self.own_write = None;
-                        return Err(e);
-                    }
+                    self.write(&content, now)?;
                     self.history.touch(id, now)?;
+                    self.copies += 1;
+                    if !self.config.paused(now) {
+                        self.send(&content);
+                    }
                     Reply::Done
                 }
             },
@@ -218,6 +284,12 @@ impl Engine {
             },
             // The service waits. The engine only knows the present.
             Request::Wait { .. } => Reply::Revision(self.revision),
+            // Only the settings are kept here. The service asks the link.
+            Request::Link(LinkRequest::Configure(s)) => {
+                self.change_config(|c| c.sync = s)?;
+                Reply::Done
+            }
+            Request::Link(_) => Reply::Error(NO_LINK.into()),
             Request::Settings => Reply::Settings(self.config.settings()),
             Request::Configure(settings) => {
                 self.change_config(|c| c.apply(settings))?;
@@ -258,6 +330,7 @@ impl Engine {
             stats: self.history.stats()?,
             notice: (!notices.is_empty()).then(|| notices.join("；")),
             host: self.host,
+            link: None,
         })
     }
 }
@@ -281,6 +354,7 @@ mod tests {
     use crate::clipboard::FakeClipboard;
     use crate::content::{self, tests::encode};
     use crate::history::Entry;
+    use crate::link::{Line, LinkStatus, PublicServer};
     use crate::protocol::Settings;
 
     const MIN: i64 = 60_000;
@@ -347,6 +421,130 @@ mod tests {
         assert_eq!(previews(&mut e), ["c", "a"]);
         assert_eq!(status(&mut e, 4).paused_until, Some(3 + 15 * MIN));
         assert_eq!(status(&mut e, 3 + 15 * MIN).paused_until, None);
+    }
+
+    #[derive(Default)]
+    struct FakeLink(std::sync::Mutex<Vec<Content>>);
+
+    impl Link for FakeLink {
+        fn copied(&self, content: &Content) {
+            self.0.lock().unwrap().push(content.clone());
+        }
+        fn answer(&self, _: LinkRequest) -> Reply {
+            Reply::Done
+        }
+        fn status(&self) -> LinkStatus {
+            LinkStatus::default()
+        }
+    }
+
+    fn linked() -> (tempfile::TempDir, Engine, FakeClipboard, Arc<FakeLink>) {
+        let (d, mut e, clip) = engine();
+        let link = Arc::new(FakeLink::default());
+        e.link = Some(link.clone());
+        (d, e, clip, link)
+    }
+
+    fn sent(link: &FakeLink) -> Vec<String> {
+        let sent = link.0.lock().unwrap();
+        let text = |c: &Content| match c {
+            Content::Text(t) => t.clone(),
+            Content::Image(_) => "image".into(),
+        };
+        sent.iter().map(text).collect()
+    }
+
+    #[test]
+    fn copies_go_to_the_other_computer() {
+        let (_d, mut e, _, link) = linked();
+        e.on_event(copied("a", None), 1);
+        e.on_event(copied("secret", Some("com.apple.Passwords")), 2);
+        e.on_event(ClipEvent::Skipped(Skip::Sensitive), 2);
+        e.on_event(copied("b", None), 3);
+        let a = id(&mut e, "a");
+        e.handle(Request::Copy { id: a }, 4);
+        e.on_event(copied("a", None), 5); // our own write
+        e.handle(Request::Pause { minutes: None }, 6);
+        e.on_event(copied("c", None), 7);
+        assert_eq!(sent(&link), ["a", "b", "a"]);
+    }
+
+    #[test]
+    fn copying_from_the_history_while_paused_stays_here() {
+        let (_d, mut e, _, link) = linked();
+        e.on_event(copied("a", None), 1);
+        e.handle(Request::Pause { minutes: None }, 2);
+        let a = id(&mut e, "a");
+        assert!(is_done(e.handle(Request::Copy { id: a }, 3)));
+        assert_eq!(sent(&link), ["a"]);
+    }
+
+    #[test]
+    fn received_content_is_written_recorded_and_not_sent_back() {
+        let (_d, mut e, clip, link) = linked();
+        let ticket = e.begin(1).unwrap();
+        assert!(e.deliver(ticket, &t("a"), "linux", 2));
+        e.on_event(copied("a", None), 3);
+        assert!(*clip.written.lock().unwrap() == [t("a")]);
+        assert_eq!(entries(&mut e)[0].source, "linux");
+        assert_eq!(entries(&mut e)[0].uses, 1);
+        assert!(sent(&link).is_empty());
+        // Copying the same later is meant for the other side again.
+        e.on_event(copied("a", None), 2 + 2001);
+        assert_eq!(sent(&link), ["a"]);
+    }
+
+    #[test]
+    fn a_newer_copy_here_wins_even_if_it_is_not_recorded() {
+        for newer in [
+            copied("b", None),
+            copied("b", Some("com.apple.Passwords")),
+            ClipEvent::Skipped(Skip::Sensitive),
+        ] {
+            let (_d, mut e, clip, _) = linked();
+            let ticket = e.begin(1).unwrap();
+            e.on_event(newer, 2);
+            assert!(!e.deliver(ticket, &t("a"), "linux", 3));
+            assert!(clip.written.lock().unwrap().is_empty());
+            assert!(!previews(&mut e).contains(&"a".into()));
+        }
+    }
+
+    #[test]
+    fn nothing_is_received_while_paused() {
+        let (_d, mut e, clip, _) = linked();
+        let ticket = e.begin(1).unwrap();
+        e.handle(Request::Pause { minutes: None }, 2);
+        assert!(e.begin(3).is_none());
+        assert!(!e.deliver(ticket, &t("a"), "linux", 3));
+        assert!(clip.written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn peer_and_link_settings_survive_other_changes() {
+        let (d, mut e, _) = engine();
+        let peer = Peer {
+            id: "key".into(),
+            name: "linux".into(),
+            addresses: vec!["100.64.0.2".into()],
+            ..Peer::default()
+        };
+        let settings = LinkSettings {
+            line: Line::Tailscale,
+            images: false,
+            public_server: PublicServer::Off,
+            ..LinkSettings::default()
+        };
+        e.set_peer(Some(peer.clone())).unwrap();
+        let configure = LinkRequest::Configure(settings.clone());
+        assert!(is_done(e.handle(Request::Link(configure), 1)));
+        e.handle(Request::Pause { minutes: None }, 1);
+        let Reply::Settings(s) = e.handle(Request::Settings, 1) else {
+            panic!()
+        };
+        assert!(is_done(e.handle(Request::Configure(s), 1)));
+        let (e, _) = start(d.path());
+        assert_eq!((e.peer(), e.link_settings()), (Some(peer), settings));
     }
 
     #[test]

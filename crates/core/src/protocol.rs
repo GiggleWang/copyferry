@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::history::{Entry, Stats};
+use crate::link::{LinkRequest, LinkStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -47,6 +48,8 @@ pub enum Request {
     Wait {
         revision: u64,
     },
+    /// For the channel to the other computer.
+    Link(LinkRequest),
 }
 
 // No Debug: replies carry clipboard content, which must not reach logs.
@@ -85,6 +88,9 @@ pub struct Status {
     pub notice: Option<String>,
     #[serde(default)]
     pub host: Host,
+    /// Without a channel, or from an older service, nothing.
+    #[serde(default)]
+    pub link: Option<Box<LinkStatus>>,
 }
 
 /// The program that runs the service.

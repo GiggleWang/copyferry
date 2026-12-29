@@ -9,8 +9,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::clipboard::{ClipEvent, Clipboard};
-use crate::engine::Engine;
+use crate::engine::{Engine, NO_LINK};
 use crate::ipc::{self, Server};
+use crate::link::{Inlet, Link, LinkRequest};
 pub use crate::protocol::Host;
 use crate::protocol::{Reply, Request};
 use crate::{Error, Result, now_ms};
@@ -33,7 +34,7 @@ pub struct Service {
     news: Arc<News>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     engine: Mutex<Engine>,
     on_change: Box<dyn Fn() + Send + Sync>,
     news: Arc<News>,
@@ -43,7 +44,7 @@ struct Shared {
 
 impl Shared {
     /// Announces changes after unlocking, so listeners may ask back.
-    fn with<T>(&self, act: impl FnOnce(&mut Engine) -> T) -> T {
+    pub(crate) fn with<T>(&self, act: impl FnOnce(&mut Engine) -> T) -> T {
         let (result, changed) = {
             let mut engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
             let before = engine.revision();
@@ -58,6 +59,32 @@ impl Shared {
             (self.on_change)();
         }
         result
+    }
+
+    fn answer(&self, request: Request) -> Reply {
+        let link = || self.with(|e| e.link.clone());
+        match request {
+            Request::Link(request) => {
+                if let LinkRequest::Configure(_) = &request {
+                    let saved = self.with(|e| e.handle(Request::Link(request.clone()), now_ms()));
+                    if saved != Reply::Done {
+                        return saved;
+                    }
+                }
+                match link() {
+                    Some(link) => link.answer(request),
+                    None => Reply::Error(NO_LINK.into()),
+                }
+            }
+            Request::Status => {
+                let mut reply = self.with(|e| e.handle(Request::Status, now_ms()));
+                if let Reply::Status(status) = &mut reply {
+                    status.link = link().map(|l| Box::new(l.status()));
+                }
+                reply
+            }
+            request => self.with(|e| e.handle(request, now_ms())),
+        }
     }
 }
 
@@ -135,7 +162,7 @@ impl Service {
         let to_come = news.clone();
         let answer = Arc::new(move |request| match (request, weak.upgrade()) {
             (Request::Wait { revision }, _) => to_come.wait(revision),
-            (request, Some(shared)) => shared.with(|e| e.handle(request, now_ms())),
+            (request, Some(shared)) => shared.answer(request),
             (_, None) => Reply::Error(Error::NotRunning.to_string()),
         });
         let stopping = stop.clone();
@@ -150,7 +177,19 @@ impl Service {
     }
 
     pub fn handle(&self, r: Request) -> Reply {
-        self.shared.with(|e| e.handle(r, now_ms()))
+        self.shared.answer(r)
+    }
+
+    /// Connects the channel to the other computer.
+    pub fn attach(&self, link: Arc<dyn Link>) {
+        self.shared.with(|e| {
+            e.link = Some(link);
+            e.link_changed();
+        });
+    }
+
+    pub fn inlet(&self) -> Inlet {
+        Inlet(Arc::downgrade(&self.shared))
     }
 
     /// False when a part of the service died. It records nothing from then on.
@@ -231,6 +270,7 @@ mod tests {
     use super::*;
     use crate::clipboard::FakeClipboard;
     use crate::content;
+    use crate::link::{LinkSettings, LinkStatus};
     use crate::protocol::Status;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
@@ -276,6 +316,72 @@ mod tests {
             Err(e) => panic!("{e}"),
             _ => panic!("unexpected reply"),
         }
+    }
+
+    struct SlowLink(std::sync::Mutex<Receiver<()>>);
+
+    impl Link for SlowLink {
+        fn copied(&self, _: &content::Content) {}
+        fn answer(&self, _: LinkRequest) -> Reply {
+            let _ = self.0.lock().unwrap().recv();
+            Reply::Done
+        }
+        fn status(&self) -> LinkStatus {
+            LinkStatus {
+                trouble: Some("x".into()),
+                ..LinkStatus::default()
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_link_blocks_nothing_else() {
+        let d = tempfile::tempdir().unwrap();
+        let (service, _events, _) = start(d.path()).unwrap();
+        let unpair = Request::Link(LinkRequest::Unpair);
+        assert!(matches!(service.handle(unpair.clone()), Reply::Error(_)));
+        let (go, wait) = channel();
+        service.attach(Arc::new(SlowLink(std::sync::Mutex::new(wait))));
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| crate::ipc::call(d.path(), &unpair));
+            std::thread::sleep(Duration::from_millis(100));
+            let Ok(Reply::Status(status)) = crate::ipc::call(d.path(), &Request::Status) else {
+                panic!("no status")
+            };
+            assert_eq!(status.link.unwrap().trouble.unwrap(), "x");
+            assert!(!slow.is_finished());
+            go.send(()).unwrap();
+            assert!(slow.join().unwrap().is_ok_and(|r| r == Reply::Done));
+        });
+    }
+
+    #[test]
+    fn link_settings_are_saved_before_the_link_hears_of_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (service, _events, changes) = start(d.path()).unwrap();
+        let (go, wait) = channel();
+        service.attach(Arc::new(SlowLink(std::sync::Mutex::new(wait))));
+        go.send(()).unwrap();
+        let settings = LinkSettings {
+            text: false,
+            ..LinkSettings::default()
+        };
+        let before = changes.load(Ordering::SeqCst);
+        let request = Request::Link(LinkRequest::Configure(settings.clone()));
+        assert!(service.handle(request) == Reply::Done);
+        assert_eq!(service.inlet().settings(), settings);
+        assert!(changes.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn the_inlet_does_not_keep_the_service() {
+        let d = tempfile::tempdir().unwrap();
+        let (service, _events, _) = start(d.path()).unwrap();
+        let inlet = service.inlet();
+        assert!(inlet.begin().is_some());
+        service.stop().unwrap();
+        assert!(inlet.begin().is_none() && inlet.set_peer(None).is_err());
+        assert!(start(d.path()).is_ok());
     }
 
     #[test]
