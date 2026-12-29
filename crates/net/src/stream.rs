@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 
 use crate::ground::Ground;
+use crate::hub::is_relayed;
 use crate::lock;
 use crate::session::end;
 use crate::wire::close;
@@ -148,10 +149,10 @@ impl Streams {
             }
         } else if self.ways.borrow().relayed {
             StreamState::Relayed
-        } else if self.guest.found_nobody() {
-            StreamState::NoHost
         } else if running {
             StreamState::Running
+        } else if self.guest.found_nobody() {
+            StreamState::NoHost
         } else {
             StreamState::Ready
         }
@@ -283,6 +284,12 @@ impl Flow {
 /// Sends what fits into the packets of this line. The oldest ones that still
 /// wait are dropped if there are too many.
 fn send(conn: &Connection, packets: &mut Vec<Bytes>) {
+    // A line may fall back to a public server at any time, before it is
+    // replaced by another one.
+    if is_relayed(conn) {
+        packets.clear();
+        return;
+    }
     let most = conn.max_datagram_size().unwrap_or(0);
     packets.retain(|p| p.len() <= most);
     let _ = conn.send_many_datagrams(packets);
@@ -334,4 +341,38 @@ async fn join(
         Some(ReadError::Reset(code)) => code.into_inner().try_into().ok(),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::endpoint::presets;
+    use iroh::tls::CaTlsConfig;
+    use iroh::{RelayMode, test_utils::run_relay_server};
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn nothing_goes_through_a_public_server() {
+        let (map, url, _server) = run_relay_server().await.unwrap();
+        let open = || {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .alpns(vec![ALPN.to_vec()])
+                .clear_ip_transports()
+                .bind()
+        };
+        let (here, there) = (open().await.unwrap(), open().await.unwrap());
+        there.online().await;
+        let to = EndpointAddr::new(there.id()).with_relay_url(url);
+        let accepted = async { there.accept().await.unwrap().await.unwrap() };
+        let (conn, other) = tokio::join!(here.connect(to, ALPN), accepted);
+        let conn = conn.unwrap();
+        assert!(is_relayed(&conn));
+        let mut packets = vec![Bytes::from_static(b"\xbb\x7e\0\x01picture")];
+        send(&conn, &mut packets);
+        assert!(packets.is_empty());
+        let arrived = timeout(Duration::from_secs(1), other.read_datagram()).await;
+        assert!(arrived.is_err(), "it was sent");
+    }
 }

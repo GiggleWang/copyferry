@@ -1,8 +1,8 @@
 # copyferry
 
-Mac 和 Linux 的剪贴板历史工具，可以在两台电脑之间同步剪贴板和发送文件。Mac 上是菜单栏软件，Linux 上是状态栏图标和窗口，两个系统都有命令行。
+Mac 和 Linux 的剪贴板历史工具，可以在两台电脑之间同步剪贴板、发送文件，并为 Moonlight 提供线路。Mac 上是菜单栏软件，Linux 上是状态栏图标和窗口，两个系统都有命令行。
 
-串流在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
+设计和取舍见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
 
 ## Mac 软件
 

@@ -2,12 +2,14 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use copyferry_core::link::StreamState::{self, NoHost, Off, Ready, Running, Taken};
 use iroh::endpoint::ReadError;
 
 use super::*;
+use crate::ground::{self, Reach};
 use crate::stream;
 
 const HTTP: u16 = 47989;
@@ -440,6 +442,109 @@ fn a_host_that_does_not_run_is_mentioned() {
     let _sunshine = Sunshine::start(b.ports);
     assert!(answers(a.ports));
     until("it runs now", || a.stream() == Ready);
+}
+
+#[test]
+fn a_host_that_starts_late_is_noticed() {
+    // By any sign of it, also by a conversation that ends badly.
+    let signs: [fn(Ports); 2] = [
+        |ports| Player::new(ports, CONTROL).exchange(CONTROL, b"hello"),
+        |ports| {
+            let mut visitor = TcpStream::connect(ports.at(HTTP)).unwrap();
+            visitor.write_all(b"?").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let now = Some(Duration::ZERO);
+            rustix::net::sockopt::set_socket_linger(&visitor, now).unwrap();
+        },
+    ];
+    for sign in signs {
+        let (a, b) = ready(&[1]);
+        assert!(!answers(a.ports));
+        until("nobody is there", || a.stream() == NoHost);
+        let _sunshine = Sunshine::start(b.ports);
+        sign(a.ports);
+        until("it is noticed", || a.stream() == Ready);
+    }
+}
+
+/// Carries packets between two sockets. One of those with a size like this
+/// waits until another one has passed it. The first is number 1.
+fn mixed_up_road(sizes: Range<usize>, waits: usize, until: usize) -> (SocketAddr, UdpSocket) {
+    let near = UdpSocket::bind("[::1]:0").unwrap();
+    let far = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (at, there) = (near.local_addr().unwrap(), far.try_clone().unwrap());
+    let back = near.try_clone().unwrap();
+    let from: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+    let sender = from.clone();
+    std::thread::spawn(move || {
+        let (mut packet, mut late, mut count) = ([0; 2048], vec![], 0);
+        while let Ok((n, at)) = near.recv_from(&mut packet) {
+            *sender.lock().unwrap() = Some(at);
+            if sizes.contains(&n) {
+                count += 1;
+                if count == waits {
+                    late = packet[..n].to_vec();
+                    continue;
+                }
+                if count == until {
+                    let _ = far.send(&late);
+                }
+            }
+            let _ = far.send(&packet[..n]);
+        }
+    });
+    let answers = there.try_clone().unwrap();
+    std::thread::spawn(move || {
+        let mut packet = [0; 2048];
+        loop {
+            if let (Ok(n), Some(to)) = (answers.recv(&mut packet), *from.lock().unwrap()) {
+                let _ = back.send_to(&packet[..n], to);
+            }
+        }
+    });
+    (at, there)
+}
+
+/// Tailscale delivers whole batches of packets in the wrong order. The first
+/// thousand are left alone, because somewhere among them the keys change once,
+/// and old keys are not kept for so long.
+#[tokio::test]
+async fn packets_that_arrive_late_are_not_lost() {
+    let open = async |n: u8, at: &str| {
+        let ground = Ground::Tunnel(at.parse().unwrap());
+        let key = SecretKey::from_bytes(&[n; 32]);
+        ground::open(&ground, &key, &Reach::Given).await.unwrap()
+    };
+    let (here, there) = (open(1, "[::1]:0").await, open(2, "127.0.0.1:0").await);
+    let (road, end) = mixed_up_road(900..1000, 1500, 2000);
+    end.connect(there.bound_sockets()[0]).unwrap();
+    let to = EndpointAddr::from_parts(there.id(), [TransportAddr::Ip(road)]);
+    let accepted = async { there.accept().await.unwrap().await.unwrap() };
+    let (conn, other) = tokio::join!(here.connect(to, stream::ALPN), accepted);
+    let conn = conn.unwrap();
+    let (mut arrived, mut last) = (vec![false; 2500], 0);
+    let mut late = 0;
+    let mut take = |packet: bytes::Bytes| {
+        let n = usize::from(u16::from_be_bytes([packet[0], packet[1]]));
+        assert!(!std::mem::replace(&mut arrived[n], true), "{n} came twice");
+        late = late.max(last - n.min(last));
+        last = last.max(n);
+    };
+    for n in 0..2500_u16 {
+        let packet = [&n.to_be_bytes()[..], &[7; 900]].concat();
+        conn.send_datagram(packet.into()).unwrap();
+        let wait = Duration::from_micros(if n % 10 == 9 { 2000 } else { 0 });
+        while let Ok(packet) = tokio::time::timeout(wait, other.read_datagram()).await {
+            take(packet.unwrap());
+        }
+    }
+    let rest = Duration::from_millis(500);
+    while let Ok(packet) = tokio::time::timeout(rest, other.read_datagram()).await {
+        take(packet.unwrap());
+    }
+    let missing: Vec<_> = (0..2500).filter(|n| !arrived[*n]).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    assert!(late > 400, "the road is not mixed up: {late}");
 }
 
 #[test]

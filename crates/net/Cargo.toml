@@ -32,5 +32,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 
 [dev-dependencies]
 copyferry-core = { path = "../core", features = ["test-util"] }
+# A public server of our own, within this computer.
+iroh = { version = "=1.7.0", default-features = false, features = ["test-utils"] }
 tempfile.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }

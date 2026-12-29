@@ -209,12 +209,15 @@ impl Streams {
         let result = result.await;
         self.use_it();
         self.guest.programs.fetch_sub(1, Ordering::Relaxed);
-        let nobody = match result {
-            Some(Ok(())) => false,
-            Some(Err(Some(NOBODY))) => true,
-            _ => return,
-        };
-        if self.guest.nobody.swap(nobody, Ordering::Relaxed) != nobody {
+        if let Some(result) = result {
+            // However it ended, somebody was there.
+            self.found(result != Err(Some(NOBODY)));
+        }
+    }
+
+    /// Whether Sunshine runs there.
+    fn found(&self, somebody: bool) {
+        if self.guest.nobody.swap(!somebody, Ordering::Relaxed) == somebody {
             self.news.notify_one();
         }
     }
@@ -255,6 +258,7 @@ impl Streams {
     }
 
     fn bring_home(&self, flow: Flow, packet: &Bytes) {
+        self.found(true);
         let doors = lock(&self.guest.doors);
         let Some(door) = doors.iter().find(|d| d.port == flow.port) else {
             return;

@@ -27,8 +27,10 @@ thiserror = "2"
 toml = "1"
 unicode-segmentation = "1"
 
-# Marks packets of a stream as video, which the original can't.
+# The first takes packets that are hundreds behind, the second marks those of a
+# stream as video. The originals can't.
 [patch.crates-io]
+noq-proto = { path = "vendor/noq-proto" }
 noq-udp = { path = "vendor/noq-udp" }
 
 [profile.release]
