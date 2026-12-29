@@ -2,10 +2,10 @@
 seed
 start_shell
 # The last digit of a port stands for a network.
-start_service --loopback 21021,21022
+start_service --loopback 21021,21022 --stream-from 26000
 mkdir -m 700 "$HOME/partner"
 # Not through a function, whose shell would be ended in its place.
-COPYFERRY_DIR=$HOME/partner "$BIN/copyferry" daemon --fake-clipboard --loopback 21031,21032 \
+COPYFERRY_DIR=$HOME/partner "$BIN/copyferry" daemon --fake-clipboard --loopback 21031,21032 --stream-from 26100 \
   >>"$OUT/$SCENARIO-service.log" 2>&1 &
 until_ok 5 partner status
 clipboard='await new Promise(r => St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_, t) => r(t)))'
@@ -29,8 +29,13 @@ shot devices-paired
 # 同步图片 off
 at click 453 449
 until_ok 3 grep -q "^images = false" "$COPYFERRY_DIR/config.toml" && echo "ok: images are off"
+# 允许串流
+at click 440 507
+until_ok 3 grep -q "^stream = true" "$COPYFERRY_DIR/config.toml" && echo "ok: streams are allowed"
+stream=$(partner stream | head -1)
+check "the partner allows none" "允许另一台电脑串流：否" "$stream"
 # The third line, which is the first of the partner's addresses.
-at click 440 506
+at click 440 575
 press Down Down Return
 until_ok 3 grep -q '^line = "127.0.0.1:2103' "$COPYFERRY_DIR/config.toml" && echo "ok: a line is chosen"
 until_ok 3 says 127.0.0.1
@@ -43,9 +48,17 @@ js 'await d.clickActor(d.icon()); await d.sleep(300)' >/dev/null
 shot devices-menu
 first=$(js 'return d.items(d.icon().menu)[0].text')
 case $first in "$name · 127.0.0.1:2103"*毫秒) echo "ok: the menu shows the line" ;; *) echo "FAILED: $first" ;; esac
-check "the end of the menu" '["打开剪贴板历史","发送文件…","同步剪贴板","暂停记录","设置…","退出 copyferry"]' \
-  "$(js 'return d.items(d.icon().menu).slice(-6).map(i => i.text)')"
+check "the end of the menu" '["打开剪贴板历史","发送文件…","线路","同步剪贴板","暂停记录","设置…","退出 copyferry"]' \
+  "$(js 'return d.items(d.icon().menu).slice(-7).map(i => i.text)')"
 js 'd.icon().menu.close(); return 1' >/dev/null
+# Another line, from the menu.
+js "await d.clickActor(d.icon()); await d.sleep(200);
+  const all = d.items(d.icon().menu).find(i => i.text === '线路').item;
+  await d.clickActor(all); await d.sleep(500)" >/dev/null
+shot devices-routes
+js "const all = d.items(d.icon().menu).find(i => i.text === '线路').item;
+  await d.clickActor(d.items(all.menu).find(i => i.text === '自动').item)" >/dev/null
+until_ok 3 grep -q '^line = "auto"' "$COPYFERRY_DIR/config.toml" && echo "ok: a line is chosen in the menu"
 open_from_menu 同步剪贴板
 until_ok 3 grep -q "^on = false" "$COPYFERRY_DIR/config.toml" && echo "ok: switched off"
 open_from_menu 同步剪贴板
