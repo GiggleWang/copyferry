@@ -87,7 +87,7 @@ pub unsafe extern "C" fn cf_request(
             return Ok(Reply::Done);
         }
         if !core.is_running() {
-            return Err(Error::Remote("剪贴板记录意外停止".into()));
+            return Err(Error::Remote("剪贴板记录意外停止，请退出并重新打开 copyferry".into()));
         }
         Ok(core.handle(parse::<Request>(request)?))
     });

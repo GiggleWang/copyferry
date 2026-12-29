@@ -18,6 +18,8 @@ public final class HistoryModel {
     }
     public private(set) var entries: [Entry] = []
     public var selection: Int64?
+    /// False until the first answer, when an empty list means nothing yet.
+    public private(set) var isLoaded = false
     /// Why the history can't be shown or the latest action failed.
     public var problem: String? { actionProblem ?? loadProblem }
 
@@ -55,6 +57,7 @@ public final class HistoryModel {
         reset()
         entries = []
         selection = nil
+        isLoaded = false
     }
 
     private func reset() {
@@ -100,6 +103,7 @@ public final class HistoryModel {
     private static let limit = 100_000
 
     private func show(_ new: [Entry]) {
+        isLoaded = true
         let old = entries
         entries = new
         if wantsFirst {

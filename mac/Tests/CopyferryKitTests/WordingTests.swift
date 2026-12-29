@@ -3,7 +3,7 @@ import Testing
 
 @testable import CopyferryKit
 
-struct TextTests {
+struct WordingTests {
     func entry(_ preview: String, _ kind: Entry.Kind = .text) -> Entry {
         Entry(
             id: 1, kind: kind, preview: preview, bytes: 1_234_567, width: 600, height: 300,
@@ -11,19 +11,19 @@ struct TextTests {
     }
 
     @Test func menuTitlesAreShort() {
-        #expect(Text.menuTitle(entry("short")) == "short")
+        #expect(Wording.menuTitle(entry("short")) == "short")
         let family = "👨‍👩‍👧"
-        let long = Text.menuTitle(entry(String(repeating: family, count: 50)))
+        let long = Wording.menuTitle(entry(String(repeating: family, count: 50)))
         #expect(long == String(repeating: family, count: 39) + "…")
-        #expect(Text.menuTitle(entry("", .image)) == "图片 600×300")
-        #expect(Text.menuTitle(entry("")) == "（空白文字）")
+        #expect(Wording.menuTitle(entry("", .image)) == "图片 600×300")
+        #expect(Wording.menuTitle(entry("")) == "（空白文字）")
     }
 
     @Test func sizesMatchTheCommandLine() {
-        #expect(Text.size(999) == "999 B")
-        #expect(Text.size(12_300) == "12 KB")
-        #expect(Text.size(1_234_567) == "1.2 MB")
-        #expect(Text.size(2_000_000_000) == "2.0 GB")
+        #expect(Wording.size(999) == "999 B")
+        #expect(Wording.size(12_300) == "12 KB")
+        #expect(Wording.size(1_234_567) == "1.2 MB")
+        #expect(Wording.size(2_000_000_000) == "2.0 GB")
     }
 
     @Test func timesAreRelativeToToday() {
@@ -31,8 +31,9 @@ struct TextTests {
         calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
         let now = Date(timeIntervalSince1970: 1_798_515_121)  // 2026-12-29 11:32
         func time(_ secondsAgo: Double) -> String {
-            Text.time(now.addingTimeInterval(-secondsAgo), now: now, calendar: calendar)
+            Wording.time(now.addingTimeInterval(-secondsAgo), now: now, calendar: calendar)
         }
+        #expect(Wording.clock(now, calendar: calendar) == "11:32")
         #expect(time(20) == "刚刚")
         #expect(time(5 * 60) == "5 分钟前")
         #expect(time(3 * 3600) == "今天 08:32")

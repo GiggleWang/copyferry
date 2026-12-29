@@ -78,12 +78,12 @@ public final class Overview {
     public private(set) var state = State()
 
     private let core: Core
-    private let asksEachTime: () -> Bool
+    private let asksEachTime: @MainActor () -> Bool
     private var following: Task<Void, Never>?
     private var pauseEnd: Task<Void, Never>?
     private static let count = 5
 
-    public init(core: Core = .shared, asksEachTime: @escaping () -> Bool = { false }) {
+    public init(core: Core = .shared, asksEachTime: @escaping @MainActor () -> Bool = { false }) {
         self.core = core
         self.asksEachTime = asksEachTime
     }

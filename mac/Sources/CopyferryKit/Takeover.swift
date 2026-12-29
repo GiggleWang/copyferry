@@ -14,6 +14,22 @@ public struct Takeover {
     let removeAgent: () -> Void
     let wait: () async -> Void
 
+    public init(
+        start: @escaping () throws -> Void,
+        isAgentInstalled: @escaping () -> Bool,
+        stopAgent: @escaping () async -> Void,
+        startAgent: @escaping () async -> Void,
+        removeAgent: @escaping () -> Void,
+        wait: @escaping () async -> Void
+    ) {
+        self.start = start
+        self.isAgentInstalled = isAgentInstalled
+        self.stopAgent = stopAgent
+        self.startAgent = startAgent
+        self.removeAgent = removeAgent
+        self.wait = wait
+    }
+
     /// How often to try while the login service is still shutting down.
     private static let rounds = 15
 

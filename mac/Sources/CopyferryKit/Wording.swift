@@ -1,7 +1,7 @@
 import Foundation
 
 /// Wording shared by the menu and the windows.
-public enum Text {
+public enum Wording {
     /// One short line that describes an entry.
     public static func menuTitle(_ e: Entry, limit: Int = 40) -> String {
         switch e.kind {
@@ -24,6 +24,12 @@ public enum Text {
 
     public static func dimensions(_ e: Entry) -> String {
         "\(e.width ?? 0)×\(e.height ?? 0)"
+    }
+
+    /// The time of day, as in "15:30".
+    public static func clock(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
     }
 
     public static func time(

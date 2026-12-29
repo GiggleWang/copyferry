@@ -64,7 +64,7 @@ public struct Status: Codable, Equatable, Sendable {
     }
 }
 
-public struct Settings: Codable, Equatable, Sendable {
+public struct HistorySettings: Codable, Equatable, Sendable {
     public var retentionDays: UInt32
     public var maxEntries: UInt
     public var maxImageMB: UInt64
@@ -92,7 +92,7 @@ public enum Request: Equatable, Sendable {
     case resume
     case status
     case settings
-    case configure(Settings)
+    case configure(HistorySettings)
 }
 
 extension Request: Encodable {
@@ -144,7 +144,7 @@ public enum Reply: Equatable, Sendable {
     case done
     case cleared(Int)
     case status(Status)
-    case settings(Settings)
+    case settings(HistorySettings)
     case error(String)
 }
 

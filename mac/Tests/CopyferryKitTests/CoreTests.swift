@@ -224,8 +224,9 @@ struct WithCore {
             let m = await model(core)
             m.query = "a"
             await m.settled()
+            #expect(m.isLoaded)
             m.close()
-            #expect(m.entries.isEmpty)
+            #expect(m.entries.isEmpty && !m.isLoaded)
             try core.fakeCopy("while closed")
             try await Task.sleep(for: .milliseconds(100))
             #expect(m.entries.isEmpty, "a closed window does no work")

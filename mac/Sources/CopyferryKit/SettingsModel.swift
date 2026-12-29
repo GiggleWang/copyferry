@@ -3,7 +3,7 @@ import Observation
 @MainActor @Observable
 public final class SettingsModel {
     /// The settings in effect.
-    public private(set) var settings: Settings?
+    public private(set) var settings: HistorySettings?
     public private(set) var problem: String?
     private let core: Core
 
@@ -27,13 +27,13 @@ public final class SettingsModel {
     }
 
     /// Whether entries may disappear as soon as `new` is applied.
-    public func deletesEntries(_ new: Settings) -> Bool {
+    public func deletesEntries(_ new: HistorySettings) -> Bool {
         guard let settings else { return false }
         return new.retentionDays < settings.retentionDays || new.maxEntries < settings.maxEntries
             || new.maxImageMB < settings.maxImageMB
     }
 
-    public func apply(_ new: Settings) async {
+    public func apply(_ new: HistorySettings) async {
         do {
             try await core.send(.configure(new))
             problem = nil

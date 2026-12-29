@@ -1,0 +1,148 @@
+import AppKit
+import CopyferryKit
+
+/// The icon in the menu bar and its menu.
+@MainActor
+final class StatusController: NSObject, NSMenuDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let overview = Overview { Clipboard.asksEachTime() }
+    private let history = HistoryWindow()
+    private let settings = SettingsWindow()
+
+    override init() {
+        super.init()
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        item.menu = menu
+        updateIcon()
+        overview.follow { [weak self] in self?.updateIcon() }
+    }
+
+    private func updateIcon() {
+        let (symbol, text) = Self.icon(overview.state)
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
+        image?.isTemplate = true
+        item.button?.image = image
+        item.button?.toolTip = text
+    }
+
+    static func icon(_ state: Overview.State) -> (symbol: String, text: String) {
+        switch state.mood() {
+        case .recording: ("list.clipboard", "copyferry")
+        case .paused: ("pause.circle", "copyferry：已暂停记录")
+        case .broken: ("exclamationmark.triangle", "copyferry：剪贴板不可用")
+        }
+    }
+
+    // The menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.items = overview.state.menu().map(item)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        // The answer to the system's question may have changed meanwhile.
+        Task { await overview.refresh() }
+    }
+
+    func item(_ line: Overview.Line) -> NSMenuItem {
+        switch line {
+        case .separator:
+            return .separator()
+        case .note(let text):
+            let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            // Notes may be long, and a menu is as wide as its widest line.
+            if text.count > 40 {
+                item.title = text.prefix(39) + "…"
+                item.toolTip = text
+            }
+            return item
+        case .allowAccess:
+            let item = ActionItem("系统每次复制都会询问，点此改为允许…") { Clipboard.openSystemSettings() }
+            item.image = Self.symbol("hand.raised")
+            return item
+        case .entry(let entry):
+            let item = ActionItem(Wording.menuTitle(entry)) { [weak self] in self?.copy(entry.id) }
+            if let png = overview.state.thumbnails[entry.id] {
+                item.image = Self.thumbnail(png)
+            }
+            return item
+        case .history:
+            return ActionItem("打开剪贴板历史") { [weak self] in self?.showHistory() }
+        case .pause:
+            let item = NSMenuItem(title: "暂停记录", action: nil, keyEquivalent: "")
+            let choices = NSMenu()
+            choices.items = [
+                ActionItem("15 分钟") { [weak self] in self?.ask(.pause(minutes: 15)) },
+                ActionItem("1 小时") { [weak self] in self?.ask(.pause(minutes: 60)) },
+                ActionItem("直到手动恢复") { [weak self] in self?.ask(.pause(minutes: nil)) },
+            ]
+            item.submenu = choices
+            return item
+        case .resume(let end):
+            let title = end.map { "恢复记录（\(Wording.clock($0))自动恢复）" } ?? "恢复记录"
+            return ActionItem(title) { [weak self] in self?.ask(.resume) }
+        case .settings:
+            return ActionItem("设置…", key: ",") { [weak self] in self?.showSettings() }
+        case .quit:
+            return ActionItem("退出 copyferry", key: "q") { NSApp.terminate(nil) }
+        }
+    }
+
+    private static func symbol(_ name: String) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil)
+    }
+
+    private static func thumbnail(_ png: Data) -> NSImage? {
+        guard let image = Picture.decode(png, maxPixels: 96) else { return nil }
+        let scale = min(64 / CGFloat(image.width), 32 / CGFloat(image.height))
+        return NSImage(
+            cgImage: image,
+            size: NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+        )
+    }
+
+    // Actions
+
+    private func copy(_ id: Int64) {
+        ask(.copy(id))
+    }
+
+    private func ask(_ request: Request) {
+        Task {
+            do {
+                try await Core.shared.send(request)
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.messageText = "没有完成"
+                alert.informativeText = error.localizedDescription
+                NSApp.activate()
+                alert.runModal()
+            }
+        }
+    }
+
+    func showHistory() {
+        history.open(under: item.button?.window)
+    }
+
+    func showSettings() {
+        settings.open()
+    }
+}
+
+private final class ActionItem: NSMenuItem {
+    private let act: () -> Void
+
+    init(_ title: String, key: String = "", act: @escaping () -> Void) {
+        self.act = act
+        super.init(title: title, action: #selector(run), keyEquivalent: key)
+        target = self
+    }
+
+    required init(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func run() { act() }
+}
