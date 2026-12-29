@@ -5,7 +5,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::history::HistoryWindow;
-use crate::{settings, welcome};
+use crate::{send, settings, welcome};
 
 /// Also the name of the desktop file, which gives the windows their icon.
 pub const ID: &str = "io.github.gigglewang.copyferry";
@@ -29,16 +29,14 @@ pub fn run() -> glib::ExitCode {
     });
     let history: Rc<RefCell<Option<HistoryWindow>>> = Rc::default();
     let settings: Rc<RefCell<Option<adw::ApplicationWindow>>> = Rc::default();
+    let sending: Rc<RefCell<Option<adw::ApplicationWindow>>> = Rc::default();
     app.connect_command_line(move |app, line| {
         let arguments = line.arguments();
-        let window: gtk::Window = if arguments.iter().any(|a| a == "settings") {
-            let mut open = settings.borrow_mut();
-            let window = open.get_or_insert_with(|| settings::window(app));
-            window.connect_destroy({
-                let settings = settings.clone();
-                move |_| drop(settings.take())
-            });
-            window.clone().upcast()
+        let asked = |window: &str| arguments.iter().any(|a| a == window);
+        let window: gtk::Window = if asked("settings") {
+            one(&settings, || settings::window(app))
+        } else if asked("send") {
+            one(&sending, || send::window(app))
         } else {
             let mut open = history.borrow_mut();
             match &*open {
@@ -59,4 +57,19 @@ pub fn run() -> glib::ExitCode {
         glib::ExitCode::SUCCESS
     });
     app.run()
+}
+
+/// The window that is open, or a new one.
+fn one(
+    open: &Rc<RefCell<Option<adw::ApplicationWindow>>>,
+    new: impl FnOnce() -> adw::ApplicationWindow,
+) -> gtk::Window {
+    let window = open.borrow().clone().unwrap_or_else(|| {
+        let window = new();
+        let place = open.clone();
+        window.connect_destroy(move |_| drop(place.take()));
+        window
+    });
+    open.replace(Some(window.clone()));
+    window.upcast()
 }

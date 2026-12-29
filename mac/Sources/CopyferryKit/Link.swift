@@ -99,6 +99,8 @@ public struct LinkStatus: Codable, Equatable, Sendable {
     public var active: Active?
     public var settings: LinkSettings
     public var trouble: String?
+    /// Files on their way, and those that ended a short while ago.
+    public var transfers: [Transfer]?
 
     /// One line for the menu. `nil` without a paired computer.
     public var summary: String? {
@@ -155,11 +157,15 @@ public enum LinkRequest: Equatable, Sendable {
     case pair(code: String)
     case unpair
     case configure(LinkSettings)
+    /// Sends these files, given by their full paths.
+    case send(paths: [String])
+    /// Ends these transfers, in whichever direction.
+    case cancel(ids: [UInt64])
 }
 
 extension LinkRequest: Encodable {
     private enum Key: String, CodingKey {
-        case link, code
+        case link, code, paths, ids
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -173,6 +179,12 @@ extension LinkRequest: Encodable {
         case .configure(let settings):
             try c.encode("configure", forKey: .link)
             try settings.encode(to: encoder)
+        case .send(let paths):
+            try c.encode("send", forKey: .link)
+            try c.encode(paths, forKey: .paths)
+        case .cancel(let ids):
+            try c.encode("cancel", forKey: .link)
+            try c.encode(ids, forKey: .ids)
         }
     }
 }

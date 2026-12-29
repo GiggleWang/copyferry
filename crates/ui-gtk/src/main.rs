@@ -1,6 +1,6 @@
 //! The windows on Linux. Started by the status icon or the list of apps when
 //! needed, and gone with the last window.
-//!   copyferry-ui [history | settings]
+//!   copyferry-ui [history | settings | send]
 
 #[cfg(target_os = "linux")]
 mod app;
@@ -10,6 +10,8 @@ mod devices;
 mod history;
 #[cfg(target_os = "linux")]
 mod preview;
+#[cfg(target_os = "linux")]
+mod send;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]

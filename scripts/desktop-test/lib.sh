@@ -85,7 +85,7 @@ at() {
     await d.$1(w.x + $2, w.y + $3); await d.sleep(300)" >/dev/null
 }
 
-# ui [history|settings]: start the windows and wait for one.
+# ui [history|settings|send]: start the windows and wait for one.
 ui() {
   "$BIN/copyferry-ui" "$@" &
   ui=$!

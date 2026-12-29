@@ -43,8 +43,8 @@ js 'await d.clickActor(d.icon()); await d.sleep(300)' >/dev/null
 shot devices-menu
 first=$(js 'return d.items(d.icon().menu)[0].text')
 case $first in "$name · 127.0.0.1:2103"*毫秒) echo "ok: the menu shows the line" ;; *) echo "FAILED: $first" ;; esac
-check "the end of the menu" '["打开剪贴板历史","同步剪贴板","暂停记录","设置…","退出 copyferry"]' \
-  "$(js 'return d.items(d.icon().menu).slice(-5).map(i => i.text)')"
+check "the end of the menu" '["打开剪贴板历史","发送文件…","同步剪贴板","暂停记录","设置…","退出 copyferry"]' \
+  "$(js 'return d.items(d.icon().menu).slice(-6).map(i => i.text)')"
 js 'd.icon().menu.close(); return 1' >/dev/null
 open_from_menu 同步剪贴板
 until_ok 3 grep -q "^on = false" "$COPYFERRY_DIR/config.toml" && echo "ok: switched off"

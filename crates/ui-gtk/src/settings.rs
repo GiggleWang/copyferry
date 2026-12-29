@@ -304,7 +304,7 @@ impl Parts {
     }
 }
 
-fn toast(toasts: &adw::ToastOverlay, text: &str) {
+pub fn toast(toasts: &adw::ToastOverlay, text: &str) {
     toasts.add_toast(adw::Toast::new(&glib::markup_escape_text(text)));
 }
 

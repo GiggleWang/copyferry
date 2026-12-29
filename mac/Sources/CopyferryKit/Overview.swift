@@ -24,6 +24,9 @@ public final class Overview {
         case entry(Entry)
         case separator
         case history
+        case sendFiles
+        /// Files on their way. A click may cancel these.
+        case transfer(ids: [UInt64], text: String)
         /// Shared with the other computer, or not. Holds what a click asks for.
         case sync(on: Bool, change: LinkSettings)
         case pause
@@ -61,6 +64,13 @@ public final class Overview {
             return status?.link?.isApart == true ? .apart : .recording
         }
 
+        /// The lines about files on their way.
+        public var transfers: [Line] {
+            Transfer.rows(status?.link?.transfers ?? []).map {
+                .transfer(ids: $0.ids, text: $0.text)
+            }
+        }
+
         public func menu(now: Date = .now) -> [Line] {
             var lines: [Line] = []
             if let problem {
@@ -74,6 +84,7 @@ public final class Overview {
             }
             if let link = status?.link {
                 lines += [link.summary, link.trouble].compactMap { $0.map(Line.note) }
+                lines += transfers
             }
             if access != .allowed {
                 lines.append(.allowAccess(access))
@@ -85,6 +96,7 @@ public final class Overview {
             lines += [.separator, .history]
             if let link = status?.link, link.peer != nil {
                 let settings = link.settings
+                lines.append(.sendFiles)
                 lines.append(.sync(on: settings.isSyncing, change: settings.switched))
             }
             switch pause(now: now) {

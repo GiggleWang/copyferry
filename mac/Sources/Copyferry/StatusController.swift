@@ -8,6 +8,10 @@ final class StatusController: NSObject, NSMenuDelegate {
     private let overview = Overview { Clipboard.access() }
     private let history = HistoryWindow()
     private let settings = SettingsWindow()
+    private let notifications = Notifications()
+    /// While it is open.
+    private weak var menu: NSMenu?
+    private var isChoosing = false
 
     override init() {
         super.init()
@@ -16,7 +20,21 @@ final class StatusController: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         item.menu = menu
         updateIcon()
-        overview.follow { [weak self] in self?.updateIcon() }
+        overview.follow { [weak self] in self?.update() }
+    }
+
+    private func update() {
+        updateIcon()
+        updateTransfers()
+        notifications.update(overview.state.status?.link)
+    }
+
+    /// Moves the numbers on in an open menu. Its lines stay where they are.
+    private func updateTransfers() {
+        for case .transfer(let ids, let text) in overview.state.transfers {
+            let item = menu?.items.first { $0.representedObject as? [UInt64] == ids }
+            item?.title = text
+        }
     }
 
     private func updateIcon() {
@@ -44,7 +62,12 @@ final class StatusController: NSObject, NSMenuDelegate {
         menu.items = overview.state.menu().map(item)
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        self.menu = menu
+    }
+
     func menuDidClose(_ menu: NSMenu) {
+        self.menu = nil
         // The answer to the system's question may have changed meanwhile.
         Task { await overview.refresh() }
     }
@@ -76,6 +99,15 @@ final class StatusController: NSObject, NSMenuDelegate {
             return item
         case .history:
             return ActionItem("打开剪贴板历史") { [weak self] in self?.showHistory() }
+        case .sendFiles:
+            return ActionItem("发送文件…") { [weak self] in self?.chooseFiles() }
+        case .transfer(let ids, let text):
+            let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+            item.representedObject = ids
+            item.submenu = NSMenu()
+            item.submenu?.addItem(
+                ActionItem("取消") { [weak self] in self?.ask(.link(.cancel(ids: ids))) })
+            return item
         case .sync(let on, let change):
             let item = ActionItem("同步剪贴板") { [weak self] in
                 self?.ask(.link(.configure(change)))
@@ -119,6 +151,25 @@ final class StatusController: NSObject, NSMenuDelegate {
 
     private func copy(_ id: Int64) {
         ask(.copy(id))
+    }
+
+    private func chooseFiles() {
+        guard !isChoosing else { return }
+        isChoosing = true
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.prompt = "发送"
+        let peer = overview.state.status?.link?.peer?.name ?? "另一台电脑"
+        panel.message = "选择要发送到 \(peer) 的文件"
+        // Otherwise it opens behind the program in front.
+        NSApp.activate()
+        panel.begin { [weak self] answer in
+            self?.isChoosing = false
+            if answer == .OK {
+                self?.ask(.link(.send(paths: panel.urls.map { $0.path(percentEncoded: false) })))
+            }
+        }
     }
 
     private func ask(_ request: Request) {

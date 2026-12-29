@@ -8,7 +8,11 @@ Exec=copyferry-ui history
 Icon=io.github.gigglewang.copyferry
 Categories=GTK;GNOME;Utility;
 StartupNotify=true
-Actions=settings;
+Actions=send;settings;
+
+[Desktop Action send]
+Name=发送文件
+Exec=copyferry-ui send
 
 [Desktop Action settings]
 Name=设置

@@ -151,6 +151,8 @@ public enum Reply: Equatable, Sendable {
     case cleared(Int)
     case status(Status)
     case settings(HistorySettings)
+    /// The numbers of the transfers.
+    case sending([UInt64])
     case error(String)
 }
 
@@ -177,6 +179,7 @@ extension Reply: Decodable {
         case "cleared": self = .cleared(try data())
         case "status": self = .status(try data())
         case "settings": self = .settings(try data())
+        case "sending": self = .sending(try data())
         case "error": self = .error(try data())
         default:
             throw DecodingError.dataCorruptedError(
