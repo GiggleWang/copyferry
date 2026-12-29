@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use copyferry_core::Error;
@@ -36,8 +37,8 @@ struct Parts {
     model: RefCell<History>,
     /// The rows that exist right now, by entry.
     rows: RefCell<HashMap<i64, Row>>,
-    /// Return was pressed before the results for the last keys arrived.
-    copy_soon: Cell<bool>,
+    /// The second half of a double click must not copy again.
+    copying: Cell<bool>,
     /// The list is being filled, so its selection means nothing.
     filling: Cell<bool>,
     /// Where the pointer was. Scrolling moves rows under a resting pointer.
@@ -144,7 +145,7 @@ impl HistoryWindow {
             start,
             model: RefCell::new(History::open()),
             rows: RefCell::default(),
-            copy_soon: Cell::default(),
+            copying: Cell::default(),
             filling: Cell::default(),
             pointer: Cell::new((-1.0, -1.0)),
         }));
@@ -159,8 +160,7 @@ impl HistoryWindow {
 
     /// As if just opened.
     pub fn reset(&self) {
-        *self.0.model.borrow_mut() = History::open();
-        self.0.copy_soon.set(false);
+        self.0.model.borrow_mut().reopen();
         self.0.search.set_text("");
         self.0.search.grab_focus();
         self.load();
@@ -188,10 +188,9 @@ impl HistoryWindow {
             let get = get.clone();
             move |_| {
                 let Some(this) = get() else { return };
-                if this.0.model.borrow().is_current() {
-                    this.copy_selected();
-                } else {
-                    this.0.copy_soon.set(true);
+                let id = this.0.model.borrow_mut().press_return();
+                if let Some(id) = id {
+                    this.copy(id);
                 }
             }
         });
@@ -227,6 +226,10 @@ impl HistoryWindow {
         p.window.add_controller(keys);
         // After a click elsewhere, typing still searches.
         p.search.set_key_capture_widget(Some(&p.window));
+        // Input methods only work in a field that has the keyboard.
+        p.search.connect_search_started(|search| {
+            search.grab_focus();
+        });
         // Escape also works when a button or the list has the keyboard.
         let escape = gtk::EventControllerKey::new();
         escape.connect_key_pressed({
@@ -305,12 +308,18 @@ impl HistoryWindow {
         let (generation, request) = self.0.model.borrow_mut().request();
         let get = self.weak();
         glib::spawn_future_local(async move {
-            let reply = ask(request).await;
+            let mut reply = ask(request.clone()).await;
+            if matches!(&reply, Err(e) if !matches!(e, Error::NotRunning)) {
+                // Perhaps cut off by a service that is just ending.
+                glib::timeout_future(Duration::from_millis(500)).await;
+                reply = ask(request).await;
+            }
             let Some(this) = get() else { return };
             if this.0.model.borrow_mut().answer(generation, reply) {
                 this.show();
-                if this.0.copy_soon.take() {
-                    this.copy_selected();
+                let id = this.0.model.borrow_mut().take_awaited();
+                if let Some(id) = id {
+                    this.copy(id);
                 }
             }
         });
@@ -393,11 +402,17 @@ impl HistoryWindow {
     }
 
     fn copy(&self, id: i64) {
+        if self.0.copying.replace(true) {
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
             match ask(Request::Copy { id }).await {
                 Ok(_) => this.0.window.close(),
-                Err(e) => this.tell(&e.to_string()),
+                Err(e) => {
+                    this.0.copying.set(false);
+                    this.tell(&e.to_string());
+                }
             }
         });
     }

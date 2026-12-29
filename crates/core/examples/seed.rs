@@ -1,5 +1,6 @@
 //! Fills an empty data directory with made-up entries, for looking at windows.
-//!   COPYFERRY_DIR=... seed [count]
+//!   COPYFERRY_DIR=... seed [count] [line]
+//! With `line`, the newest is a single line of 1 MiB.
 
 use copyferry_core::content::{self, Content};
 use copyferry_core::history::History;
@@ -48,6 +49,9 @@ fn main() {
         picture(2560, 1440, [230, 130, 40]),
         text("10.88.0.1"),
     ]);
+    if std::env::args().nth(2).is_some() {
+        items.push(text(&"{\"键\":[1,2]},".repeat(1 << 16)));
+    }
     let dir = data_dir().expect("a private directory");
     let mut history = History::open(&dir).expect("opens");
     let start = now_ms() - 60_000 * items.len() as i64;

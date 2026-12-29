@@ -1,5 +1,8 @@
 //! Explains once what is recorded and how to prevent it.
 
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
+
 use adw::prelude::*;
 use copyferry_core::data_dir;
 
@@ -14,7 +17,14 @@ pub fn show_once(window: &gtk::Window) {
     let Ok(marker) = data_dir().map(|dir| dir.join("welcomed")) else {
         return;
     };
-    if marker.exists() || std::fs::write(&marker, "").is_err() {
+    let mut new = OpenOptions::new();
+    if new
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)
+        .is_err()
+    {
         return;
     }
     let dialog = adw::AlertDialog::new(Some("copyferry 会记录剪贴板"), Some(TEXT));

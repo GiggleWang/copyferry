@@ -16,6 +16,8 @@ use jiff::tz::TimeZone;
 
 use crate::service::ask;
 
+const LONGEST_LINE: usize = 2000;
+
 #[derive(Clone)]
 pub struct Preview(Rc<Parts>);
 
@@ -141,7 +143,9 @@ impl Preview {
         let p = &self.0;
         let page = match content {
             Content::Text(text) => {
-                p.text.buffer().set_text(&text);
+                p.text
+                    .buffer()
+                    .set_text(&wording::broken(&text, LONGEST_LINE));
                 p.scroll.vadjustment().set_value(0.0);
                 "text"
             }

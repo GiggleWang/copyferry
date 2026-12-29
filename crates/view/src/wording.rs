@@ -69,6 +69,25 @@ fn local(at: i64, tz: &TimeZone) -> Option<DateTime> {
     Some(tz.to_datetime(t))
 }
 
+/// Breaks lines longer than `limit` characters. Laying out a line of a
+/// megabyte, such as minified JSON, would block a window for seconds.
+pub fn broken(text: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / limit);
+    let mut length = 0;
+    for c in text.chars() {
+        if c == '\n' {
+            length = 0;
+        } else if length == limit {
+            out.push('\n');
+            length = 1;
+        } else {
+            length += 1;
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -86,6 +105,15 @@ pub(crate) mod tests {
             uses: 1,
             pinned: false,
         }
+    }
+
+    #[test]
+    fn long_lines_are_broken_for_display_only_where_needed() {
+        assert_eq!(broken("短\n\n行\n", 4), "短\n\n行\n");
+        assert_eq!(broken("一二三四", 4), "一二三四");
+        assert_eq!(broken("一二三四五\nab", 4), "一二三四\n五\nab");
+        assert_eq!(broken(&"x".repeat(9), 4), "xxxx\nxxxx\nx");
+        assert_eq!(broken("", 4), "");
     }
 
     #[test]

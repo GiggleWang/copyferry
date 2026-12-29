@@ -13,6 +13,11 @@ id=io.github.gigglewang.copyferry
 bin=$HOME/.local/bin
 share=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$bin" "$share/applications" "$share/icons/hicolor/scalable/apps"
+# Whoever chose not to start the service at login keeps that choice.
+later=on
+if [ -e "$bin/copyferry" ] && ! "$bin/copyferry" autostart status | grep -q 已启用; then
+  later=off
+fi
 # `mv` replaces a program that is running. Writing into it would fail.
 for program in copyferry copyferry-ui; do
   install -m 755 "$built/$program" "$bin/.$program.new"
@@ -27,13 +32,7 @@ if command -v update-desktop-database >/dev/null; then
   update-desktop-database -q "$share/applications" || true
 fi
 
-# Starts the service or replaces the running one. Whoever chose not to start
-# it at login keeps that choice.
-unit=$HOME/.config/systemd/user/copyferry.service
-later=on
-if [ -e "$unit" ] && ! "$bin/copyferry" autostart status | grep -q 已启用; then
-  later=off
-fi
+# Starts the service or replaces the running one.
 "$bin/copyferry" autostart on
 [ $later = on ] || "$bin/copyferry" autostart off --keep-running
 echo "已安装。状态栏里有 copyferry 的图标，应用列表里也能找到它。"

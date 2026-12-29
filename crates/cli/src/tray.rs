@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use copyferry_core::protocol::{Reply, Request};
 use copyferry_core::{Error, Result, ipc, now_ms};
@@ -71,6 +71,7 @@ fn follow(dir: &std::path::Path, events: &Receiver<Event>, icon: &Icon, quit: &A
     let ask = |r: Request| ipc::call(dir, &r);
     let mut state = State::read(&ask, &State::default());
     let mut shown: Option<Handle<Icon>> = None;
+    let mut complained = false;
     loop {
         if shown.as_ref().is_none_or(Handle::is_stopped) {
             let icon = Icon {
@@ -78,7 +79,16 @@ fn follow(dir: &std::path::Path, events: &Receiver<Event>, icon: &Icon, quit: &A
                 events: icon.events.clone(),
             };
             // At login, the desktop may still be starting.
-            shown = icon.assume_sni_available(true).spawn().ok();
+            shown = match icon.assume_sni_available(true).spawn() {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    // Once, not every minute.
+                    if !std::mem::replace(&mut complained, true) {
+                        eprintln!("状态栏图标暂时无法显示：{e}");
+                    }
+                    None
+                }
+            };
         }
         let now = now_ms();
         let pause = state.paused_until(now).filter(|end| *end != i64::MAX);
@@ -137,21 +147,42 @@ fn open(window: &str, token: Option<String>) -> Result<()> {
     }
     // systemd ends everything that belongs to a service together with it. A
     // window should survive a restart, so it gets a scope of its own.
-    let mut command = if std::env::var_os("INVOCATION_ID").is_some() {
-        let mut c = Command::new("systemd-run");
-        c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
-        c.arg(program);
-        c
-    } else {
-        Command::new(program)
-    };
-    command.arg(window);
-    if let Some(token) = token {
-        command.env("XDG_ACTIVATION_TOKEN", token);
+    let mut scoped = Command::new("systemd-run");
+    scoped.args(["--user", "--scope", "--quiet", "--collect", "--"]);
+    scoped.arg(&program);
+    let mut ways = vec![Command::new(program)];
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        ways.insert(0, scoped);
     }
-    let mut child = command.spawn()?;
-    std::thread::spawn(move || child.wait());
+    for command in &mut ways {
+        command.arg(window);
+        if let Some(token) = &token {
+            command.env("XDG_ACTIVATION_TOKEN", token);
+        }
+    }
+    std::thread::spawn(move || {
+        if let Err(why) = first_that_works(ways) {
+            tell("无法打开窗口", &why);
+        }
+    });
     Ok(())
+}
+
+/// Tries the next command when one fails right away. Ends with the program.
+fn first_that_works(ways: Vec<Command>) -> std::result::Result<(), String> {
+    let mut why = String::new();
+    for mut command in ways {
+        let start = Instant::now();
+        match command.status() {
+            // Later, the window was there, and its end is not our business.
+            Ok(status) if status.success() || start.elapsed() > Duration::from_secs(3) => {
+                return Ok(());
+            }
+            Ok(status) => why = format!("copyferry-ui 没有正常启动（{status}）"),
+            Err(e) => why = e.to_string(),
+        }
+    }
+    Err(why)
 }
 
 /// Shows a notification, because the menu is gone by now.

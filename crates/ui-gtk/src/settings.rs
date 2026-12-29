@@ -5,11 +5,11 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use copyferry_core::protocol::{Reply, Request, Settings};
-use copyferry_core::{Result, data_dir};
+use copyferry_core::{Error, Result, data_dir};
 use copyferry_view::settings::{choices, deletes_entries};
 use gtk::{gio, glib};
 
-use crate::service::{ask, command, starts_at_login};
+use crate::service::{ask, changes, command, start, starts_at_login};
 
 const DAYS: &[u32] = &[1, 3, 7, 14, 30, 90, 365];
 const ENTRIES: &[usize] = &[100, 200, 500, 1000, 2000, 5000];
@@ -18,6 +18,7 @@ const IMAGE_MB: &[u64] = &[100, 250, 500, 1000, 2000, 5000];
 struct Parts {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
+    stopped: adw::Banner,
     login: adw::SwitchRow,
     days: adw::ComboRow,
     entries: adw::ComboRow,
@@ -70,6 +71,11 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
     }
     let body = adw::ToolbarView::builder().content(&page).build();
     body.add_top_bar(&adw::HeaderBar::new());
+    let stopped = adw::Banner::builder()
+        .title("copyferry 没有运行，现在复制的内容不会被记录")
+        .button_label("启动")
+        .build();
+    body.add_top_bar(&stopped);
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&body));
     let window = adw::ApplicationWindow::builder()
@@ -83,6 +89,7 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
     let parts = Rc::new(Parts {
         window: window.clone(),
         toasts,
+        stopped,
         login,
         days,
         entries,
@@ -94,8 +101,10 @@ pub fn window(app: &adw::Application) -> adw::ApplicationWindow {
     parts.connect(&clear, &folder);
     let weak = Rc::downgrade(&parts);
     glib::spawn_future_local(async move {
-        if let Some(parts) = weak.upgrade() {
-            parts.read().await;
+        let changes = changes();
+        while changes.recv().await.is_ok() {
+            let Some(parts) = weak.upgrade() else { return };
+            parts.read(false).await;
             parts.read_login().await;
         }
     });
@@ -144,6 +153,14 @@ impl Parts {
                 });
             }
         });
+        self.stopped.connect_button_clicked({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(this) = weak.upgrade() {
+                    glib::spawn_future_local(async move { this.tell(start().await) });
+                }
+            }
+        });
         clear.connect_clicked({
             let weak = weak.clone();
             move |_| {
@@ -174,11 +191,22 @@ impl Parts {
         self.toasts.add_toast(toast);
     }
 
-    async fn read(&self) {
-        let reply = self.tell(ask(Request::Settings).await);
-        let Some(Reply::Settings(s)) = reply else {
+    /// Shows what is in effect. Changes elsewhere are rare, so without `reset`
+    /// the same settings leave the widgets alone: one may be open.
+    async fn read(&self, reset: bool) {
+        let reply = ask(Request::Settings).await;
+        let stopped = matches!(reply, Err(Error::NotRunning));
+        self.stopped.set_revealed(stopped);
+        self.limits.set_sensitive(reply.is_ok());
+        if stopped {
+            return;
+        }
+        let Some(Reply::Settings(s)) = self.tell(reply) else {
             return;
         };
+        if !reset && self.settings.borrow().as_ref() == Some(&s) {
+            return;
+        }
         self.filling.set(true);
         fill(&self.days, DAYS, s.retention_days, |d| format!("{d} 天"));
         fill(&self.entries, ENTRIES, s.max_entries, |n| format!("{n} 条"));
@@ -190,7 +218,6 @@ impl Parts {
             }
         });
         self.filling.set(false);
-        self.limits.set_sensitive(true);
         *self.settings.borrow_mut() = Some(s);
     }
 
@@ -229,8 +256,7 @@ impl Parts {
         if sure {
             self.tell(ask(Request::Configure(new)).await);
         }
-        // Shows what is in effect, also after a refusal.
-        self.read().await;
+        self.read(true).await;
     }
 
     async fn clear(&self) {

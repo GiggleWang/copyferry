@@ -22,6 +22,8 @@ pub struct History {
     generation: u64,
     wants_first: bool,
     waiting: bool,
+    /// Return was pressed before the answer for the last keys arrived.
+    awaited: bool,
 }
 
 impl History {
@@ -32,6 +34,14 @@ impl History {
             waiting: true,
             ..Self::default()
         }
+    }
+
+    /// As if just opened. Answers to earlier requests stay out of date.
+    pub fn reopen(&mut self) {
+        *self = Self {
+            generation: self.generation,
+            ..Self::open()
+        };
     }
 
     pub fn query(&self) -> &str {
@@ -71,6 +81,8 @@ impl History {
         self.query = query.to_owned();
         self.wants_first = true;
         self.waiting = true;
+        // They typed on, so it was not for what comes now.
+        self.awaited = false;
         true
     }
 
@@ -141,6 +153,20 @@ impl History {
         !self.waiting
     }
 
+    /// What to copy now. Nothing while the answer is still to come: then
+    /// `take_awaited` has it afterwards.
+    pub fn press_return(&mut self) -> Option<i64> {
+        self.awaited = self.waiting;
+        if self.waiting { None } else { self.selection }
+    }
+
+    /// What an early Return wanted. Ask after every answer.
+    pub fn take_awaited(&mut self) -> Option<i64> {
+        std::mem::take(&mut self.awaited)
+            .then_some(self.selection)
+            .flatten()
+    }
+
     pub fn select(&mut self, id: i64) {
         if self.entries.iter().any(|e| e.id == id) {
             self.set_selection(Some(id));
@@ -203,6 +229,44 @@ mod tests {
         assert!(h.is_loaded() && h.is_current());
         assert_eq!(h.selection(), Some(3));
         assert_eq!(h.selected().unwrap().id, 3);
+    }
+
+    #[test]
+    fn an_early_return_copies_what_was_typed_before_it() {
+        let mut h = opened(&[3, 2, 1]);
+        assert_eq!(h.press_return(), Some(3));
+        h.set_query("a");
+        let (generation, _) = h.request();
+        assert_eq!(h.press_return(), None, "3 may not match");
+        assert!(h.answer(generation, list(&[2])));
+        assert_eq!(h.take_awaited(), Some(2));
+        assert_eq!(h.take_awaited(), None, "only once");
+    }
+
+    #[test]
+    fn typing_on_takes_an_early_return_back() {
+        let mut h = opened(&[3, 2, 1]);
+        h.set_query("a");
+        h.request();
+        assert_eq!(h.press_return(), None);
+        h.set_query("ab");
+        let (generation, _) = h.request();
+        assert!(h.answer(generation, list(&[2])));
+        assert_eq!(h.take_awaited(), None);
+    }
+
+    #[test]
+    fn opening_again_ignores_what_was_asked_before() {
+        let mut h = opened(&[3, 2, 1]);
+        h.set_query("a");
+        let (old, _) = h.request();
+        h.press_return();
+        h.reopen();
+        let (generation, request) = h.request();
+        assert!(matches!(request, Request::List { .. }));
+        assert!(!h.answer(old, list(&[1])));
+        assert!(h.answer(generation, list(&[3, 2, 1])));
+        assert_eq!((h.selection(), h.take_awaited()), (Some(3), None));
     }
 
     #[test]
