@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 use super::{
     BATCH, Connections, Flow, HEADER, IDLE, MAX_FLOWS, NO_SUCH_PORT, NOBODY, PACKET, Streams, TCP,
-    UDP, VIDEO, close_all, enlarge, join, receive, send,
+    UDP, VIDEO, close_all, enlarge, join, receive,
 };
 use crate::ground::Ground;
 use crate::lock;
@@ -196,7 +196,7 @@ impl Streams {
             }
             let back = lock(&self.host.back).clone();
             match back {
-                Some(conn) => send(&conn, &mut packets),
+                Some(conn) => self.send(&conn, &mut packets),
                 None => packets.clear(),
             }
             tokio::task::yield_now().await;

@@ -179,6 +179,12 @@ fn moonlight_reaches_the_other_computer() {
     for ((port, one), (_, two)) in first.iter().zip(&second) {
         one.exchange(*port, &[1; 1050]);
         two.exchange(*port, &[2; 1]);
+        // Moonlight takes 127.0.0.1 for a fast network and asks for packets
+        // of 1408 bytes, which no line takes at once.
+        let large: Vec<u8> = (0..2000).map(|n| (n % 251) as u8).collect();
+        for size in [1160, 1408, 2000] {
+            two.exchange(*port, &large[..size]);
+        }
         one.exchange(*port, &[3; 100]);
     }
     until("both know that it runs", || {

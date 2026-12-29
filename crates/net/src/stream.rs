@@ -4,14 +4,16 @@
 //! Every line has a connection of its own, which the guest opens while it is
 //! in use. TCP connections travel as streams that start with the port. UDP
 //! packets travel as datagrams that start with the port and the number of a
-//! flow, which stands for one local address. The guest picks the line. The
-//! host answers on the one that the last packet came from.
+//! flow, which stands for one local address. Those that are too large for the
+//! line travel as two halves. The guest picks the line. The host answers on
+//! the one that the last packet came from.
 
 mod guest;
 mod host;
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,11 @@ const VIDEO_CLASS: u8 = 0x88;
 /// At each end, for one port at the other.
 const MAX_FLOWS: usize = 64;
 const HEADER: usize = 4;
+/// Set in all ports of UDP. A half is marked by its absence.
+const WHOLE: u16 = 0x8000;
+/// Halves that wait for their other one. Networks deliver hundreds of packets
+/// in the wrong order.
+const HALVES: usize = 512;
 /// Larger than any packet on a network.
 const PACKET: usize = 2048;
 const BATCH: usize = 64;
@@ -120,6 +127,8 @@ pub struct Streams {
     /// Something is to be tended before the usual time.
     wake: Notify,
     video: Video,
+    /// The number of the next packet that is sent as two halves.
+    split: AtomicU16,
     host: host::Host,
     guest: guest::Guest,
 }
@@ -132,6 +141,7 @@ impl Streams {
             news: Notify::default(),
             wake: Notify::default(),
             video: Video::new(),
+            split: AtomicU16::new(0),
             host: host::Host::default(),
             guest: guest::Guest::default(),
         }
@@ -267,42 +277,109 @@ impl Flow {
         to.put_u16(self.port);
         to.put_u16(self.number);
     }
+}
 
-    fn read(packet: &mut Bytes) -> Option<Self> {
+/// Halves with the same number belong together.
+fn split(packet: &Bytes, number: u16) -> [Bytes; 2] {
+    let (head, content) = packet.split_at(HEADER);
+    let port = u16::from_be_bytes([head[0], head[1]]);
+    let (first, second) = content.split_at(content.len().div_ceil(2));
+    [(first, 0), (second, 1)].map(|(content, which)| {
+        let mut half = BytesMut::with_capacity(HEADER + 2 + content.len());
+        half.put_u16(port & !WHOLE);
+        half.put_slice(&head[2..]);
+        half.put_u16(number << 1 | which);
+        half.put_slice(content);
+        half.freeze()
+    })
+}
+
+/// Joins what was split.
+#[derive(Default)]
+struct Halves {
+    waiting: VecDeque<(Flow, u16, Bytes)>,
+}
+
+impl Halves {
+    /// Returns a packet once it is complete, and where it goes.
+    fn read(&mut self, packet: &mut Bytes) -> Option<(Flow, Bytes)> {
         if packet.len() < HEADER {
             return None;
         }
         let head = packet.split_to(HEADER);
-        let flow = Self {
-            port: u16::from_be_bytes([head[0], head[1]]),
+        let port = u16::from_be_bytes([head[0], head[1]]);
+        let flow = Flow {
+            port: port | WHOLE,
             number: u16::from_be_bytes([head[2], head[3]]),
         };
-        UDP.contains(&flow.port).then_some(flow)
+        if !UDP.contains(&flow.port) {
+            return None;
+        }
+        if port & WHOLE != 0 {
+            return Some((flow, std::mem::take(packet)));
+        }
+        if packet.len() < 2 {
+            return None;
+        }
+        let number = packet.split_to(2);
+        let number = u16::from_be_bytes([number[0], number[1]]);
+        let same = |(f, n, _): &(Flow, u16, Bytes)| *f == flow && *n == number ^ 1;
+        // Usually it came just before.
+        let Some(at) = self.waiting.iter().rposition(same) else {
+            if self.waiting.len() == HALVES {
+                self.waiting.pop_front();
+            }
+            let half = std::mem::take(packet);
+            self.waiting.push_back((flow, number, half));
+            return None;
+        };
+        let (_, _, other) = self.waiting.remove(at)?;
+        let (first, second) = if number & 1 == 0 {
+            (&packet[..], &other[..])
+        } else {
+            (&other[..], &packet[..])
+        };
+        Some((flow, [first, second].concat().into()))
     }
 }
 
-/// Sends what fits into the packets of this line. The oldest ones that still
-/// wait are dropped if there are too many.
-fn send(conn: &Connection, packets: &mut Vec<Bytes>) {
-    // A line may fall back to a public server at any time, before it is
-    // replaced by another one.
-    if is_relayed(conn) {
-        packets.clear();
-        return;
+impl Streams {
+    /// Sends packets on this line. The oldest ones that still wait are dropped
+    /// if there are too many.
+    fn send(&self, conn: &Connection, packets: &mut Vec<Bytes>) {
+        // A line may fall back to a public server at any time, before it is
+        // replaced by another one.
+        if is_relayed(conn) {
+            packets.clear();
+            return;
+        }
+        let most = conn.max_datagram_size().unwrap_or(0);
+        if packets.iter().any(|p| p.len() > most) {
+            let mut fitting = Vec::with_capacity(packets.len() * 2);
+            for packet in packets.drain(..) {
+                if packet.len() <= most {
+                    fitting.push(packet);
+                } else {
+                    let number = self.split.fetch_add(1, Ordering::Relaxed);
+                    fitting.extend(split(&packet, number));
+                }
+            }
+            fitting.retain(|p| p.len() <= most);
+            let _ = conn.send_many_datagrams(&fitting);
+        } else {
+            let _ = conn.send_many_datagrams(packets);
+            packets.clear();
+        }
     }
-    let most = conn.max_datagram_size().unwrap_or(0);
-    packets.retain(|p| p.len() <= most);
-    let _ = conn.send_many_datagrams(packets);
-    packets.clear();
 }
 
 /// Hands on all packets that arrive, until the connection ends.
 async fn receive(conn: &Connection, mut take: impl FnMut(Flow, Bytes)) {
     let mut packets = vec![Bytes::new(); BATCH];
+    let mut halves = Halves::default();
     while let Ok(n) = conn.read_many_datagrams(&mut packets).await {
         for packet in &mut packets[..n] {
-            let mut packet = std::mem::take(packet);
-            if let Some(flow) = Flow::read(&mut packet) {
+            if let Some((flow, packet)) = halves.read(&mut std::mem::take(packet)) {
                 take(flow, packet);
             }
         }
@@ -351,6 +428,59 @@ mod tests {
     use iroh::{RelayMode, test_utils::run_relay_server};
     use tokio::time::timeout;
 
+    #[test]
+    fn halves_find_each_other() {
+        let flow = |number| Flow {
+            port: VIDEO,
+            number,
+        };
+        let whole = |flow: Flow, content: &[u8]| {
+            let mut packet = BytesMut::new();
+            flow.write(&mut packet);
+            packet.extend_from_slice(content);
+            packet.freeze()
+        };
+        let contents: Vec<Vec<u8>> = (0..600).map(|n| vec![n as u8; 1001 + n % 2]).collect();
+        let split = |n: usize| split(&whole(flow(n as u16 % 2), &contents[n]), n as u16);
+        let mut halves = Halves::default();
+        let mut take = |mut packet: Bytes| {
+            let (flow, packet) = halves.read(&mut packet)?;
+            Some((flow.number, packet.to_vec()))
+        };
+        let expected = |n: usize| Some((n as u16 % 2, contents[n].clone()));
+        // Whole ones pass.
+        assert_eq!(take(whole(flow(7), b"a")), Some((7, b"a".to_vec())));
+        // In order, turned around, and twice.
+        let [a, b] = split(0);
+        assert!(a.len().abs_diff(b.len()) <= 1 && a.len() < 520);
+        assert_eq!(take(a), None);
+        assert_eq!(take(b), expected(0));
+        let [a, b] = split(1);
+        assert_eq!(take(b.clone()), None);
+        assert_eq!(take(b), None);
+        assert_eq!(take(a), expected(1));
+        // Hundreds of others in between, and one that never comes.
+        let (first, second): (Vec<_>, Vec<_>) = (2..402).map(|n| split(n).into()).unzip();
+        let _ = first
+            .into_iter()
+            .skip(1)
+            .map(&mut take)
+            .filter(Option::is_some)
+            .count();
+        for (n, half) in (2..402).zip(second) {
+            assert_eq!(take(half), if n == 2 { None } else { expected(n) }, "{n}");
+        }
+        assert!(halves.waiting.len() <= HALVES);
+        // Nonsense.
+        for packet in [
+            &[0x3b, 0x7e][..],
+            &[0x3b, 0x7e, 0, 0, 0],
+            &[0x3b, 0x86, 0, 0, 0, 0, 1],
+        ] {
+            assert!(halves.read(&mut Bytes::copy_from_slice(packet)).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn nothing_goes_through_a_public_server() {
         let (map, url, _server) = run_relay_server().await.unwrap();
@@ -370,7 +500,7 @@ mod tests {
         let conn = conn.unwrap();
         assert!(is_relayed(&conn));
         let mut packets = vec![Bytes::from_static(b"\xbb\x7e\0\x01picture")];
-        send(&conn, &mut packets);
+        Streams::new(Ports::default()).send(&conn, &mut packets);
         assert!(packets.is_empty());
         let arrived = timeout(Duration::from_secs(1), other.read_datagram()).await;
         assert!(arrived.is_err(), "it was sent");

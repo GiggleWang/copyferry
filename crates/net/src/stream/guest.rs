@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     ALPN, BATCH, Connections, Flow, HEADER, IDLE, MAX_FLOWS, NOBODY, PACKET, Streams, TCP, TICK,
-    UDP, VIDEO, Way, close_all, enlarge, join, receive, send,
+    UDP, VIDEO, Way, close_all, enlarge, join, receive,
 };
 use crate::ground::{self, Ground};
 use crate::hub::is_relayed;
@@ -250,7 +250,7 @@ impl Streams {
             self.use_it();
             let current = self.guest.current.borrow().clone();
             match current {
-                Some(conn) => send(&conn, &mut packets),
+                Some(conn) => self.send(&conn, &mut packets),
                 None => packets.clear(),
             }
             tokio::task::yield_now().await;
