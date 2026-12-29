@@ -233,11 +233,11 @@ fn run(command: Command) -> Result<()> {
             loopback,
         } => daemon::run(
             Box::new(|events| {
-                use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
+                use copyferry_core::clipboard::ClipEvent;
                 let _ = events.send(ClipEvent::Available);
                 // A closed channel means that the clipboard thread died.
                 std::mem::forget(events);
-                Box::new(FakeClipboard::default())
+                Box::new(LatestOnly::default())
             }),
             (!loopback.is_empty()).then(|| Options::loopback(device_name(), loopback)),
             icon,
@@ -419,4 +419,17 @@ fn print_bytes(bytes: &[u8]) -> Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(bytes)?;
     Ok(out.flush()?)
+}
+
+/// A fake clipboard that keeps as much as a real one.
+#[cfg(feature = "test-util")]
+#[derive(Default)]
+struct LatestOnly(std::sync::Mutex<Option<copyferry_core::content::Content>>);
+
+#[cfg(feature = "test-util")]
+impl copyferry_core::clipboard::Clipboard for LatestOnly {
+    fn write(&self, c: &copyferry_core::content::Content) -> copyferry_core::Result<()> {
+        *self.0.lock().unwrap() = Some(c.clone());
+        Ok(())
+    }
 }

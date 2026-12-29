@@ -457,6 +457,42 @@ fn two_computers_share_what_is_copied() {
     assert!(b.ok(&["status"]).contains("对方取消了配对"));
 }
 
+/// The service runs for weeks. What a picture needed must not stay with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn pictures_do_not_leave_their_memory_behind() {
+    let [at_a, at_b] = networks();
+    // It hardly compresses, like a photo.
+    let picture = |n: u32| {
+        let mut x = n + 1;
+        let image = image::RgbImage::from_fn(2000, 1400, |_, _| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(x >> 24) as u8, (x >> 16) as u8, 0])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        content::image(png.get_ref()).unwrap()
+    };
+    let a = Daemon::with(&[0, 1, 2, 3, 4, 5].map(picture), &at_a);
+    let b = Daemon::with(&[], &at_b);
+    assert!(pair_with(&b, &a.ok(&["pair"])).status.success());
+    until("connected", 10, || a.ok(&["status"]).contains("毫秒"));
+    let ids: Vec<_> = a.entries().iter().map(|e| e.id.to_string()).collect();
+    for (n, id) in ids.iter().enumerate() {
+        a.ok(&["copy", id]);
+        until("arrives", 20, || b.entries().len() > n);
+    }
+    for (name, d) in [("sender", &a), ("receiver", &b)] {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", d.child.id())).unwrap();
+        let line = status.lines().find(|l| l.starts_with("RssAnon")).unwrap();
+        let kb: u32 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        println!("{name}: {kb} kB");
+        // The latest one is still on the clipboard.
+        let latest = d.entries()[0].bytes as u32 / 1024;
+        assert!(kb < latest + 15_000, "{name}: {kb} kB, picture {latest} kB");
+    }
+}
+
 /// A computer that sleeps or loses its network says nothing at all.
 #[test]
 fn a_frozen_partner_is_noticed_and_found_again() {

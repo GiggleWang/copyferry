@@ -23,6 +23,7 @@ unicode-segmentation.workspace = true
 unicode-width = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 
 [dev-dependencies]

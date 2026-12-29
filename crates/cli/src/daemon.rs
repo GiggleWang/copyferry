@@ -13,6 +13,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 /// a status icon if wanted. Fails when the service died, so that the service
 /// manager starts it again.
 pub fn run(clipboard: StartClipboard, channel: Option<Options>, icon: bool) -> Result<()> {
+    return_memory_early();
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGTERM, SIGINT] {
         signal_hook::flag::register(signal, stop.clone())?;
@@ -45,6 +46,22 @@ pub fn run(clipboard: StartClipboard, channel: Option<Options>, icon: bool) -> R
     }
     service.stop()
 }
+
+/// By default the C library keeps what large pictures needed, once for every
+/// thread, which adds up to more than 100 MB. With a fixed threshold, large
+/// blocks come from the system and go back at once.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_memory_early() {
+    // SAFETY: only sets numbers inside the allocator, before other threads run.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn return_memory_early() {}
 
 /// macOS reports which program is in front only through the main run loop.
 #[cfg(target_os = "macos")]
