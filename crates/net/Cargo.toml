@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Lines within one computer, so tests never reach another one.
+test-util = ["copyferry-core/test-util"]
+
 [dependencies]
 copyferry-core = { path = "../core" }
 data-encoding = "2"

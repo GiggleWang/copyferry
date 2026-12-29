@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use copyferry_core::content::Kind;
 use copyferry_core::link::{
     ActiveLine, Inlet, Line, LinkRequest, LinkSettings, LinkStatus, Peer, PublicServer,
+    is_tailscale,
 };
 use copyferry_core::protocol::Reply;
 use iroh::endpoint::{Connection, Endpoint};
@@ -24,7 +25,6 @@ use crate::choose::{Candidate, Chooser};
 use crate::clips::{self, Copy, Desk};
 use crate::code::{Code, Secret};
 use crate::ground::{self, Ground, Reach, Surroundings, label};
-use crate::interfaces::is_tailscale;
 use crate::session::{self, Beat, Failure, Gate, Offer, Pulse, Session, end};
 use crate::wire::{self, About, Message, close};
 use crate::{Options, lock};
@@ -294,10 +294,12 @@ impl Hub {
         for l in &self.live {
             end(&l.conn, close::LEAVING, b"");
         }
+        let mut farewells = tokio::task::JoinSet::new();
         for post in std::mem::take(&mut self.posts) {
             post.tasks.iter().for_each(JoinHandle::abort);
-            let _ = timeout(GOODBYE, post.endpoint.close()).await;
+            farewells.spawn(async move { post.endpoint.close().await });
         }
+        let _ = timeout(GOODBYE, farewells.join_all()).await;
     }
 
     // Endpoints

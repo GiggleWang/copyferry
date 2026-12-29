@@ -482,6 +482,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "copyferry-core",
+ "copyferry-net",
  "copyferry-view",
  "image",
  "jiff",
@@ -522,6 +523,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "copyferry-core",
+ "copyferry-net",
  "serde",
  "serde_json",
  "tempfile",

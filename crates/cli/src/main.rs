@@ -11,8 +11,12 @@ use std::process::ExitCode;
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
+use copyferry_core::link::{Line, LinkRequest, LinkStatus};
 use copyferry_core::protocol::{Reply, Request, Status};
+use copyferry_core::service::device_name;
 use copyferry_core::{Error, Result, data_dir, ipc};
+use copyferry_net::Options;
+use copyferry_view::link::{with_line, wording};
 use jiff::tz::TimeZone;
 
 #[derive(Parser)]
@@ -62,6 +66,26 @@ enum Command {
     Resume,
     #[command(about = "查看运行状态")]
     Status,
+    #[command(about = "与另一台电脑配对，同步剪贴板")]
+    Pair {
+        #[arg(
+            value_name = "配对码",
+            help = "另一台电脑生成的配对码。写 - 则在之后粘贴，不会留在命令记录里。不写则生成一个"
+        )]
+        code: Option<String>,
+        #[arg(long, help = "已经与其他电脑配对时直接替换，不再询问")]
+        yes: bool,
+    },
+    #[command(about = "取消配对")]
+    Unpair,
+    #[command(about = "查看或选择连接另一台电脑的线路")]
+    Line {
+        #[arg(
+            value_name = "线路",
+            help = "auto（自动）、direct（直连）、tailscale，或另一台电脑的 IP 地址"
+        )]
+        line: Option<Line>,
+    },
     #[command(about = "登录后自动启动后台服务")]
     Autostart {
         #[arg(value_enum, value_name = "操作")]
@@ -79,6 +103,10 @@ enum Command {
         #[cfg(feature = "test-util")]
         #[arg(long, hide = true)]
         icon: bool,
+        /// Ports of this computer that stand for networks.
+        #[cfg(feature = "test-util")]
+        #[arg(long, hide = true, value_delimiter = ',')]
+        loopback: Vec<u16>,
     },
 }
 
@@ -159,6 +187,16 @@ fn run(command: Command) -> Result<()> {
             ask(&Request::Resume)?;
             print("已恢复记录\n")
         }
+        Command::Pair { code: None, .. } => offer(),
+        Command::Pair {
+            code: Some(code),
+            yes,
+        } => pair(code, yes),
+        Command::Unpair => {
+            ask(&Request::Link(LinkRequest::Unpair))?;
+            print("已取消配对\n")
+        }
+        Command::Line { line } => choose_line(line),
         Command::Status => print(&render::status(&status()?, &TimeZone::system())),
         #[cfg(target_os = "linux")]
         Command::Autostart {
@@ -192,6 +230,7 @@ fn run(command: Command) -> Result<()> {
         Command::Daemon {
             fake_clipboard: true,
             icon,
+            loopback,
         } => daemon::run(
             Box::new(|events| {
                 use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
@@ -200,9 +239,14 @@ fn run(command: Command) -> Result<()> {
                 std::mem::forget(events);
                 Box::new(FakeClipboard::default())
             }),
+            (!loopback.is_empty()).then(|| Options::loopback(device_name(), loopback)),
             icon,
         ),
-        Command::Daemon { .. } => daemon::run(Box::new(system_clipboard::start), true),
+        Command::Daemon { .. } => daemon::run(
+            Box::new(system_clipboard::start),
+            Some(Options::new(device_name())),
+            true,
+        ),
     }
 }
 
@@ -231,6 +275,72 @@ fn status() -> Result<Status> {
         Reply::Status(s) => Ok(s),
         _ => unexpected(),
     }
+}
+
+fn link() -> Result<LinkStatus> {
+    let link = status()?.link;
+    link.map(|l| *l)
+        .ok_or_else(|| Error::Remote("正在运行的 copyferry 不支持同步，请更新后重启".into()))
+}
+
+fn offer() -> Result<()> {
+    let peer = link()?.peer;
+    let Reply::Text(code) = ask(&Request::Link(LinkRequest::PairCode))? else {
+        return unexpected();
+    };
+    if let Some(peer) = peer {
+        eprintln!(
+            "注意：配对成功后会替换现在的 {}",
+            render::printable(&peer.name)
+        );
+    }
+    eprintln!("在另一台电脑上执行 copyferry pair -，然后粘贴下面的配对码。");
+    eprintln!("10 分钟内有效，只能用一次。不要发给别人。");
+    print(&format!("{code}\n"))
+}
+
+fn pair(code: String, yes: bool) -> Result<()> {
+    let terminal = io::stdin().is_terminal();
+    if let Some(peer) = link()?.peer
+        && !yes
+    {
+        let name = render::printable(&peer.name);
+        if !terminal {
+            let why = format!("已经与 {name} 配对，确认替换请加 --yes");
+            return Err(Error::Remote(why));
+        }
+        if !confirm(&format!("已经与 {name} 配对，替换它吗？"))? {
+            return Err(Error::Remote("已取消".into()));
+        }
+    }
+    let code = if code == "-" {
+        if terminal {
+            eprint!("粘贴配对码后按回车：");
+        }
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        line
+    } else {
+        code
+    };
+    eprintln!("正在连接…");
+    ask(&Request::Link(LinkRequest::Pair { code }))?;
+    let name = link()?.peer.map(|p| p.name).unwrap_or_default();
+    print(&format!(
+        "已与 {} 配对，现在开始同步剪贴板\n",
+        render::printable(&name)
+    ))
+}
+
+fn choose_line(line: Option<Line>) -> Result<()> {
+    let link = link()?;
+    let Some(line) = line else {
+        return print(&render::lines(&link));
+    };
+    let name = wording(&line);
+    let settings = with_line(link.settings, line);
+    ask(&Request::Link(LinkRequest::Configure(settings)))?;
+    print(&format!("线路：{name}\n"))
 }
 
 fn list(r: Request, json: bool) -> Result<()> {
@@ -284,10 +394,7 @@ fn clear(all: bool, yes: bool) -> Result<()> {
         if !io::stdin().is_terminal() {
             return Err(Error::Remote(format!("将删除{what}，确认请加 --yes")));
         }
-        eprint!("将删除{what}，共 {count} 条。确定吗？[y/N] ");
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !answer.trim().eq_ignore_ascii_case("y") {
+        if !confirm(&format!("将删除{what}，共 {count} 条。确定吗？"))? {
             return Err(Error::Remote("已取消".into()));
         }
     }
@@ -295,6 +402,13 @@ fn clear(all: bool, yes: bool) -> Result<()> {
         Reply::Cleared(n) => print(&format!("已删除 {n} 条\n")),
         _ => unexpected(),
     }
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    eprint!("{question}[y/N] ");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
 fn print(text: &str) -> Result<()> {

@@ -5,11 +5,11 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use copyferry_core::link::PublicServer;
+use copyferry_core::link::{PublicServer, is_tailscale};
 use iroh::endpoint::{Builder, Endpoint, PortmapperConfig, QuicTransportConfig, VarInt, presets};
 use iroh::{RelayMode, RelayUrl, SecretKey, TransportAddr};
 
-use crate::interfaces::{Local, is_tailscale};
+use crate::interfaces::Local;
 use crate::{lock, wire};
 
 /// Of the network card.
@@ -79,6 +79,25 @@ fn grounds(local: &Local) -> Vec<Ground> {
     let tunnels = local.tunnels.iter();
     let tunnels = tunnels.map(|ip| Ground::Tunnel(SocketAddr::new(*ip, TUNNEL_PORT)));
     card.into_iter().chain(tunnels).collect()
+}
+
+/// Stands in for tunnels on one computer, for tests with whole programs. The
+/// last digit of a port says which network it belongs to.
+#[cfg(feature = "test-util")]
+pub struct Loopback(pub Vec<u16>);
+
+#[cfg(feature = "test-util")]
+impl Surroundings for Loopback {
+    fn grounds(&self) -> Vec<Ground> {
+        let local = |port: &u16| Ground::Tunnel(([127, 0, 0, 1], *port).into());
+        self.0.iter().map(local).collect()
+    }
+
+    fn towards(&self, to: SocketAddr) -> Option<Ground> {
+        let same = |port: &&u16| **port % 10 == to.port() % 10;
+        let port = self.0.iter().find(same)?;
+        Some(Ground::Tunnel(([127, 0, 0, 1], *port).into()))
+    }
 }
 
 /// How far an endpoint may go to find the other computer.

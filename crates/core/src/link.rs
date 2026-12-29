@@ -2,6 +2,7 @@
 //! other. The channel itself is in `copyferry-net`.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Weak;
 
@@ -118,11 +119,19 @@ impl FromStr for Line {
 /// An IP address, with a port if it is not the usual one.
 pub fn address_of(s: &str) -> Result<String> {
     let s = s.trim();
-    let valid = s.parse::<std::net::IpAddr>().is_ok() || s.parse::<std::net::SocketAddr>().is_ok();
+    let valid = s.parse::<IpAddr>().is_ok() || s.parse::<std::net::SocketAddr>().is_ok();
     if valid {
         Ok(s.to_owned())
     } else {
         Err(Error::Config(format!("{s} 不是 IP 地址")))
+    }
+}
+
+/// Tailscale gives every device an address from these ranges.
+pub fn is_tailscale(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
 }
 
@@ -236,5 +245,20 @@ impl Inlet {
     pub fn set_peer(&self, peer: Option<Peer>) -> Result<()> {
         let shared = self.0.upgrade().ok_or(Error::NotRunning)?;
         shared.with(|e| e.set_peer(peer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailscale_addresses() {
+        for yes in ["100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1"] {
+            assert!(is_tailscale(yes.parse().unwrap()), "{yes}");
+        }
+        for no in ["100.63.0.1", "100.128.0.1", "10.88.0.1", "fd7a::1"] {
+            assert!(!is_tailscale(no.parse().unwrap()), "{no}");
+        }
     }
 }

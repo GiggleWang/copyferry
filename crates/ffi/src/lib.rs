@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use copyferry_core::protocol::{Reply, Request};
-use copyferry_core::service::{Host, Service, StartClipboard};
+use copyferry_core::service::{Host, Service, StartClipboard, device_name};
 use copyferry_core::{Error, Result, data_dir};
+use copyferry_net::Net;
 use serde::Deserialize;
 
 type Text = unsafe extern "C" fn(context: *mut c_void, json: *const c_char);
@@ -21,7 +22,14 @@ struct Listener {
 // SAFETY: the header requires a callback that works on any thread.
 unsafe impl Send for Listener {}
 
-static CORE: Mutex<Option<Arc<Service>>> = Mutex::new(None);
+static CORE: Mutex<Option<Running>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct Running {
+    service: Arc<Service>,
+    /// Tests with a fake clipboard have none.
+    net: Option<Arc<Net>>,
+}
 static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
 
 #[derive(Deserialize)]
@@ -30,6 +38,18 @@ struct Options {
     dir: Option<PathBuf>,
     #[cfg(feature = "test-util")]
     fake: Option<Vec<fake::Item>>,
+}
+
+impl Options {
+    #[cfg(feature = "test-util")]
+    fn is_real(&self) -> bool {
+        self.fake.is_none()
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    fn is_real(&self) -> bool {
+        true
+    }
 }
 
 /// # Safety
@@ -59,13 +79,19 @@ pub unsafe extern "C" fn cf_start(
             Some(dir) => dir,
             None => data_dir()?,
         };
+        let is_real = options.is_real();
         let clipboard = clipboard(options, &dir)?;
-        *core = Some(Arc::new(Service::start(
-            &dir,
-            Host::App,
-            clipboard,
-            announce,
-        )?));
+        let service = Service::start(&dir, Host::App, clipboard, announce)?;
+        let net = is_real.then(|| {
+            let options = copyferry_net::Options::new(device_name());
+            let net = Net::start(&dir, service.inlet(), options);
+            service.attach(net.clone());
+            net
+        });
+        *core = Some(Running {
+            service: Arc::new(service),
+            net,
+        });
         Ok(Reply::Done)
     });
 }
@@ -82,7 +108,7 @@ pub unsafe extern "C" fn cf_request(
     let request = unsafe { read(request) };
     answer(reply, context, || {
         // Not locked while answering: listeners may send requests themselves.
-        let core = lock(&CORE).clone().ok_or(Error::NotRunning)?;
+        let core = lock(&CORE).clone().ok_or(Error::NotRunning)?.service;
         #[cfg(feature = "test-util")]
         if request.is_some_and(fake::copy) {
             return Ok(Reply::Done);
@@ -99,9 +125,13 @@ pub unsafe extern "C" fn cf_request(
 #[unsafe(no_mangle)]
 pub extern "C" fn cf_stop() {
     let _ = catch_unwind(|| {
-        let Some(mut core) = lock(&CORE).take() else {
+        let Some(running) = lock(&CORE).take() else {
             return;
         };
+        if let Some(net) = running.net {
+            net.stop();
+        }
+        let mut core = running.service;
         // Let requests on other threads finish, so that everything is closed
         // on return. The service stops with its last user in any case.
         for _ in 0..200 {

@@ -114,14 +114,6 @@ fn is_tunnel(ip: &IpAddr) -> bool {
     }
 }
 
-/// Tailscale gives every device an address from these ranges.
-pub fn is_tailscale(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
-        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,15 +190,5 @@ mod tests {
             ..Local::default()
         };
         assert_eq!(local.towards(ip("127.0.0.1")), Some(ip("127.0.0.1")));
-    }
-
-    #[test]
-    fn tailscale_addresses() {
-        for yes in ["100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1"] {
-            assert!(is_tailscale(ip(yes)), "{yes}");
-        }
-        for no in ["100.63.0.1", "100.128.0.1", "10.88.0.1", "fd7a::1"] {
-            assert!(!is_tailscale(ip(no)), "{no}");
-        }
     }
 }

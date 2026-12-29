@@ -1,6 +1,7 @@
 //! What the status icon and the windows show, without drawing it.
 
 pub mod history;
+pub mod link;
 pub mod overview;
 pub mod settings;
 pub mod wording;

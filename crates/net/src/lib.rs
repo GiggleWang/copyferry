@@ -54,6 +54,16 @@ impl Options {
             pace: hub::Pace::default(),
         }
     }
+
+    /// Uses only these ports of this computer.
+    #[cfg(feature = "test-util")]
+    pub fn loopback(name: String, ports: Vec<u16>) -> Self {
+        Self {
+            surroundings: Box::new(ground::Loopback(ports)),
+            public: false,
+            ..Self::new(name)
+        }
+    }
 }
 
 pub struct Net {

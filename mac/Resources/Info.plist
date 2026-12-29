@@ -16,5 +16,6 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>用来直接连接你配对的另一台电脑，同步剪贴板。</string>
 </dict>
 </plist>

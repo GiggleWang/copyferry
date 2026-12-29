@@ -2,7 +2,9 @@
 
 use copyferry_core::content::Kind;
 use copyferry_core::history::Entry;
+use copyferry_core::link::LinkStatus;
 use copyferry_core::protocol::Status;
+use copyferry_view::link;
 use copyferry_view::wording::size;
 use jiff::{Timestamp, tz::TimeZone};
 use unicode_segmentation::UnicodeSegmentation;
@@ -56,8 +58,36 @@ pub fn status(s: &Status, tz: &TimeZone) -> String {
             size(s.stats.image_bytes),
         ),
     ];
+    if let Some(l) = &s.link {
+        let summary = link::summary(l).unwrap_or_else(|| "未配对，执行 copyferry pair 开始".into());
+        lines.push(format!("同步：{}", printable(&summary)));
+        lines.extend(l.trouble.iter().map(|t| format!("提示：{}", printable(t))));
+    }
     lines.extend(s.notice.iter().map(|n| format!("提示：{}", printable(n))));
     lines.join("\n") + "\n"
+}
+
+/// The choice of the line, and what works now.
+pub fn lines(l: &LinkStatus) -> String {
+    let mut out = format!("选择：{}\n", link::wording(&l.settings.line));
+    let used = l.active.as_ref().map(|a| &a.line);
+    for line in &l.lines {
+        let mark = if used == Some(&line.line) {
+            "正在使用"
+        } else {
+            "可用"
+        };
+        out += &format!("{mark}：{}\n", printable(&link::way(line)));
+    }
+    if l.lines.is_empty() {
+        let why = if l.peer.is_some() {
+            "未连接"
+        } else {
+            "未配对"
+        };
+        out += &format!("现在：{why}\n");
+    }
+    out
 }
 
 fn description(e: &Entry) -> String {
@@ -91,7 +121,7 @@ pub fn screen(text: &str) -> String {
 }
 
 /// Replaces control characters and drops marks that reorder text on screen.
-fn printable(s: &str) -> String {
+pub fn printable(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -206,6 +236,43 @@ mod tests {
         }
         s.paused_until = Some(i64::MAX);
         assert!(status(&s, &TimeZone::UTC).contains("copyferry resume"));
+    }
+
+    #[test]
+    fn a_strange_partner_cannot_change_the_terminal() {
+        use copyferry_core::link::{ActiveLine, Line, Peer};
+        let line = ActiveLine {
+            line: Line::Tailscale,
+            relayed: false,
+            rtt_ms: Some(3),
+        };
+        let l = LinkStatus {
+            peer: Some(Peer {
+                name: "a\u{1b}[2J\nb".into(),
+                ..Peer::default()
+            }),
+            active: Some(line.clone()),
+            lines: vec![line],
+            trouble: Some("x\u{7}".into()),
+            ..LinkStatus::default()
+        };
+        assert_eq!(lines(&l), "选择：自动\n正在使用：Tailscale · 3 毫秒\n");
+        let s = Status {
+            version: "1".into(),
+            device: "mac".into(),
+            clipboard: None,
+            paused_until: None,
+            stats: Stats::default(),
+            notice: None,
+            host: Default::default(),
+            link: Some(Box::new(l)),
+        };
+        let out = status(&s, &TimeZone::UTC);
+        assert!(
+            out.contains("同步：a [2J b · Tailscale · 3 毫秒\n提示：x \n"),
+            "{out}"
+        );
+        assert_eq!(lines(&LinkStatus::default()), "选择：自动\n现在：未配对\n");
     }
 
     #[test]

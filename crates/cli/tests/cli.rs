@@ -71,6 +71,11 @@ struct Daemon {
 impl Daemon {
     /// Starts the service on a history that already holds `items`, oldest first.
     fn new(items: &[Content]) -> Self {
+        Self::with(items, &[])
+    }
+
+    /// The same, connected to networks that exist only on this computer.
+    fn with(items: &[Content], ports: &[u16]) -> Self {
         let dir = private_dir();
         let mut h = History::open(dir.path()).unwrap();
         let start = now_ms() - items.len() as i64;
@@ -78,7 +83,7 @@ impl Daemon {
             h.record(c, "mac", start + i as i64).unwrap();
         }
         drop(h);
-        let child = spawn(dir.path());
+        let child = spawn(dir.path(), ports);
         Self { dir, child }
     }
 
@@ -112,8 +117,13 @@ impl Drop for Daemon {
     }
 }
 
-fn spawn(dir: &Path) -> Child {
-    let mut child = command(dir, &["daemon", "--fake-clipboard"])
+fn spawn(dir: &Path, ports: &[u16]) -> Child {
+    let mut command = command(dir, &["daemon", "--fake-clipboard"]);
+    if !ports.is_empty() {
+        let ports: Vec<_> = ports.iter().map(ToString::to_string).collect();
+        command.args(["--loopback", &ports.join(",")]);
+    }
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -313,7 +323,7 @@ fn daemon_restarts_after_kill() {
     let mut d = Daemon::new(&[text("a")]);
     d.child.kill().unwrap();
     d.child.wait().unwrap();
-    d.child = spawn(d.dir.path());
+    d.child = spawn(d.dir.path(), &[]);
     assert_eq!(d.entries()[0].preview, "a");
 }
 
@@ -364,4 +374,123 @@ fn autostart_refuses_a_build_directory() {
     let out = run("status");
     assert!(String::from_utf8_lossy(&out.stdout).contains("未启用"));
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+// Two services on this computer, as if they were on two.
+
+/// The last digit of a port says which network it belongs to.
+fn networks() -> [[u16; 2]; 2] {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let free = |port: &u16| std::net::UdpSocket::bind(("127.0.0.1", *port)).is_ok();
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) + (std::process::id() % 500) as u16;
+        let base = 10_000 + n % 500 * 20;
+        let ports = [[base + 1, base + 2], [base + 11, base + 12]];
+        if ports.iter().flatten().all(free) {
+            return ports;
+        }
+    }
+}
+
+fn until(what: &str, seconds: u64, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn pair_with(d: &Daemon, code: &str) -> Output {
+    use std::io::Write;
+    let mut child = command(d.dir.path(), &["pair", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(code.as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+fn two() -> (Daemon, Daemon) {
+    let [a, b] = networks();
+    let text = |s: &str| content::text(s.into()).unwrap();
+    let a = Daemon::with(&[text("one"), text("two")], &a);
+    let b = Daemon::with(&[], &b);
+    let code = a.ok(&["pair"]);
+    let out = pair_with(&b, &code);
+    assert!(out.status.success(), "{}", stderr(&out));
+    until("connected", 10, || {
+        [&a, &b].iter().all(|d| d.ok(&["status"]).contains("毫秒"))
+    });
+    (a, b)
+}
+
+#[test]
+fn two_computers_share_what_is_copied() {
+    let (a, b) = two();
+    let status = b.ok(&["status"]);
+    let name = b.status().link.unwrap().peer.unwrap().name;
+    assert!(status.contains(&format!("同步：{name} · ")), "{status}");
+
+    let one = a.entries().iter().find(|e| e.preview == "one").unwrap().id;
+    a.ok(&["copy", &one.to_string()]);
+    until("arrives", 10, || {
+        b.entries().iter().any(|e| e.preview == "one")
+    });
+
+    // Only with consent, the partner is replaced.
+    let out = pair_with(&b, "copyferry-x");
+    assert!(stderr(&out).contains("--yes"), "{}", stderr(&out));
+
+    let line = a.status().link.unwrap().lines[1].line.to_string();
+    assert!(a.ok(&["line", &line]).contains(&line));
+    until("in use", 10, || {
+        a.ok(&["line"]).contains(&format!("正在使用：{line}"))
+    });
+    assert!(!a.run(&["line", "nonsense"]).status.success());
+    assert!(a.ok(&["line", "auto"]).contains("自动"));
+
+    a.ok(&["unpair"]);
+    until("both", 10, || b.ok(&["status"]).contains("未配对"));
+    assert!(b.ok(&["status"]).contains("对方取消了配对"));
+}
+
+/// A computer that sleeps or loses its network says nothing at all.
+#[test]
+fn a_frozen_partner_is_noticed_and_found_again() {
+    let (a, b) = two();
+    let signal = |s| {
+        let pid = rustix::process::Pid::from_child(&b.child);
+        rustix::process::kill_process(pid, s).unwrap();
+    };
+    signal(rustix::process::Signal::STOP);
+    until("noticed", 12, || a.ok(&["status"]).contains("未连接"));
+    signal(rustix::process::Signal::CONT);
+    until("back", 20, || a.ok(&["status"]).contains("毫秒"));
+    let id = a.entries()[0].id.to_string();
+    a.ok(&["copy", &id]);
+    until("arrives", 10, || !b.entries().is_empty());
+}
+
+#[test]
+fn stopping_with_a_partner_is_quick() {
+    let (a, mut b) = two();
+    let start = Instant::now();
+    let pid = rustix::process::Pid::from_child(&b.child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    assert!(b.child.wait().unwrap().success());
+    assert!(start.elapsed() < Duration::from_secs(3));
+    // It said goodbye, so there is no need to wait for an answer.
+    until("noticed", 2, || a.ok(&["status"]).contains("未连接"));
+}
+
+#[test]
+fn without_a_channel_pairing_says_so() {
+    let d = Daemon::new(&[]);
+    let out = d.run(&["pair"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("不支持同步"));
+    assert!(!d.ok(&["status"]).contains("同步"));
 }

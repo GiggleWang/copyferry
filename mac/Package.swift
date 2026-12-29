@@ -10,7 +10,10 @@ let package = Package(
         .target(
             name: "CopyferryKit",
             dependencies: ["CCopyferry"],
-            linkerSettings: [.linkedLibrary("copyferry_ffi"), .linkedFramework("AppKit")]
+            linkerSettings: [
+                .linkedLibrary("copyferry_ffi"), .linkedFramework("AppKit"),
+                .linkedFramework("Security"), .linkedFramework("SystemConfiguration"),
+            ]
         ),
         .executableTarget(name: "Copyferry", dependencies: ["CopyferryKit"]),
         .testTarget(name: "CopyferryKitTests", dependencies: ["CopyferryKit"]),

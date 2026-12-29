@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use copyferry_core::service::{Host, Service, StartClipboard};
 use copyferry_core::{Result, data_dir};
+use copyferry_net::{Net, Options};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 /// Runs until the system or the user asks the process to stop, on Linux with
-/// a status icon if wanted. Fails when the
-/// service died, so that the service manager starts it again.
-pub fn run(clipboard: StartClipboard, icon: bool) -> Result<()> {
+/// a status icon if wanted. Fails when the service died, so that the service
+/// manager starts it again.
+pub fn run(clipboard: StartClipboard, channel: Option<Options>, icon: bool) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGTERM, SIGINT] {
         signal_hook::flag::register(signal, stop.clone())?;
@@ -31,8 +32,16 @@ pub fn run(clipboard: StartClipboard, icon: bool) -> Result<()> {
         let _ = icon;
         Service::start(&dir, Host::Daemon, clipboard, || {})?
     };
+    let net = channel.map(|options| {
+        let net = Net::start(&dir, service.inlet(), options);
+        service.attach(net.clone());
+        net
+    });
     while !stop.load(Ordering::Relaxed) && service.is_running() {
         wait(Duration::from_millis(500));
+    }
+    if let Some(net) = net {
+        net.stop();
     }
     service.stop()
 }
