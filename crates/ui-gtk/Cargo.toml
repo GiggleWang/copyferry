@@ -1,0 +1,15 @@
+[package]
+name = "copyferry-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+async-channel = "2"
+base64.workspace = true
+copyferry-core = { path = "../core" }
+copyferry-view = { path = "../view" }
+gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
+jiff.workspace = true

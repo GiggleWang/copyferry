@@ -1,0 +1,11 @@
+.history-row { padding: 0 6px 0 10px; min-height: 34px; }
+.history-row.image { min-height: 58px; }
+.history-row .meta { font-size: 0.85em; }
+.history-list { background: none; }
+.history-list > row { border-radius: 8px; margin: 1px 6px; padding: 0; }
+.history-list > row:selected { background-color: @accent_bg_color; color: @accent_fg_color; }
+.history-list > row:selected button { color: inherit; }
+.details { font-size: 0.9em; padding: 10px 14px; }
+.footer { font-size: 0.85em; padding: 6px 14px; }
+.full-text, .full-text text { background: none; }
+.history-list > row button.pinned { background-color: alpha(currentColor, 0.25); }

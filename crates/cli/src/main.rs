@@ -66,6 +66,9 @@ enum Command {
     Autostart {
         #[arg(value_enum, value_name = "操作")]
         action: Autostart,
+        #[cfg(target_os = "linux")]
+        #[arg(long, help = "只改变下次登录是否启动，不影响正在运行的服务")]
+        keep_running: bool,
     },
     #[command(about = "在前台运行后台服务")]
     Daemon {
@@ -157,13 +160,26 @@ fn run(command: Command) -> Result<()> {
             print("已恢复记录\n")
         }
         Command::Status => print(&render::status(&status()?, &TimeZone::system())),
-        Command::Autostart { action } => match action {
+        #[cfg(target_os = "linux")]
+        Command::Autostart {
+            action,
+            keep_running: true,
+        } if !matches!(action, Autostart::Status) => {
+            if matches!(action, Autostart::On) {
+                autostart::on(true)?;
+                print("下次登录时会自动启动\n")
+            } else {
+                autostart::off(true)?;
+                print("下次登录时不再自动启动\n")
+            }
+        }
+        Command::Autostart { action, .. } => match action {
             Autostart::On => {
-                autostart::on()?;
+                autostart::on(false)?;
                 print("已启用自动启动，服务已启动\n")
             }
             Autostart::Off => {
-                autostart::off()?;
+                autostart::off(false)?;
                 print("已停用自动启动\n")
             }
             Autostart::Status => print(match autostart::status()? {

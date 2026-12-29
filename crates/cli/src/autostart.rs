@@ -24,7 +24,9 @@ const LABEL: &str = "io.github.gigglewang.copyferry";
 const LOG: &str = "copyferry.log";
 
 /// Starts the service now and at every login.
-pub fn on() -> Result<()> {
+///
+/// With `keep_running`, only the next login changes, not what runs now.
+pub fn on(keep_running: bool) -> Result<()> {
     refuse_if_app()?;
     if std::env::var_os("COPYFERRY_DIR").is_some() {
         return Err(Error::Remote(
@@ -41,14 +43,25 @@ pub fn on() -> Result<()> {
     let content = agent(&exe, &dir);
     #[cfg(target_os = "macos")]
     prepare_log(&dir)?;
+    #[cfg(target_os = "linux")]
+    if keep_running {
+        return set_login(&file, &content, true, &tool);
+    }
+    let _ = keep_running;
     turn_on(&file, &content, &tool, &|| {
         ipc::call(&dir, &Request::Status).is_ok()
     })
 }
 
 /// Stops the service and no longer starts it at login. The history stays.
-pub fn off() -> Result<()> {
+/// With `keep_running`, only the next login changes, not what runs now.
+pub fn off(keep_running: bool) -> Result<()> {
     refuse_if_app()?;
+    #[cfg(target_os = "linux")]
+    if keep_running {
+        return set_login(&file()?, "", false, &tool);
+    }
+    let _ = keep_running;
     turn_off(&file()?, &tool)
 }
 
@@ -60,7 +73,7 @@ pub enum State {
 }
 
 pub fn status() -> Result<State> {
-    Ok(match is_on(&file()?) {
+    Ok(match starts_at_login(&file()?, &tool) {
         _ if app_is_running() => State::App,
         true => State::On,
         false => State::Off,
@@ -136,8 +149,38 @@ type Tool<'a> = &'a dyn Fn(&[&str]) -> Result<()>;
 /// Whether a service answers, no matter who started it.
 type Running<'a> = &'a dyn Fn() -> bool;
 
-fn is_on(file: &Path) -> bool {
+fn is_set_up(file: &Path) -> bool {
     file.exists()
+}
+
+fn starts_at_login(file: &Path, tool: Tool) -> bool {
+    let enabled = || {
+        // On the Mac the file alone decides.
+        !cfg!(target_os = "linux") || tool(&["is-enabled", "--quiet", "copyferry.service"]).is_ok()
+    };
+    is_set_up(file) && enabled()
+}
+
+#[cfg(target_os = "linux")]
+fn set_login(file: &Path, content: &str, on: bool, tool: Tool) -> Result<()> {
+    if !on {
+        // Keeps the file, which the running service may still need.
+        return if is_set_up(file) {
+            tool(&["disable", UNIT])
+        } else {
+            Ok(())
+        };
+    }
+    write(file, content)?;
+    tool(&["daemon-reload"])?;
+    tool(&["enable", UNIT])
+}
+
+fn write(file: &Path, content: &str) -> Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(std::fs::write(file, content)?)
 }
 
 /// Writes the setup and starts the service. On failure the previous state is
@@ -168,10 +211,7 @@ fn turn_on(file: &Path, content: &str, tool: Tool, running: Running) -> Result<(
 }
 
 fn write_and_start(file: &Path, content: &str, tool: Tool, running: Running) -> Result<()> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(file, content)?;
+    write(file, content)?;
     start(file, tool)?;
     // The tools report success even when the program exits right away.
     let up = within(STARTING, running) && {
@@ -202,7 +242,7 @@ fn within(limit: Duration, condition: impl Fn() -> bool) -> bool {
 }
 
 fn turn_off(file: &Path, tool: Tool) -> Result<()> {
-    if !is_on(file) {
+    if !is_set_up(file) {
         return Ok(());
     }
     // It may be stopped or unknown already. Without the file it stays off.
@@ -392,9 +432,9 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let run = recorder(&calls, true);
         let file = d.path().join("new/dir/copyferry");
-        assert!(!is_on(&file));
+        assert!(!is_set_up(&file));
         turn_on(&file, "content", &run, &service(&calls)).unwrap();
-        assert!(is_on(&file));
+        assert!(is_set_up(&file));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
         let start = if cfg!(target_os = "macos") {
             "bootstrap"
@@ -403,7 +443,7 @@ mod tests {
         };
         assert!(calls.borrow().last().unwrap().contains(start), "{calls:?}");
         turn_off(&file, &run).unwrap();
-        assert!(!is_on(&file));
+        assert!(!is_set_up(&file));
         let stop = if cfg!(target_os = "macos") {
             "bootout"
         } else {
@@ -427,7 +467,7 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let file = d.path().join("x");
         assert!(turn_on(&file, "content", &recorder(&calls, true), &|| false).is_err());
-        assert!(!is_on(&file));
+        assert!(!is_set_up(&file));
     }
 
     #[test]
@@ -457,7 +497,7 @@ mod tests {
             }
             let e = turn_on(&file, "new", &recorder(&calls, true), &|| true).unwrap_err();
             assert!(e.to_string().contains("手动运行"), "{e}");
-            assert_eq!(is_on(&file), already_on);
+            assert_eq!(is_set_up(&file), already_on);
         }
     }
 
@@ -466,6 +506,40 @@ mod tests {
     fn logging_out_does_not_stop_the_service() {
         let unit = unit(Path::new("/x"));
         assert!(!unit.contains("PartOf") && unit.contains("WantedBy=graphical-session.target"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_next_login_can_change_without_touching_the_running_service() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let run = recorder(&calls, true);
+        let file = d.path().join("new/copyferry.service");
+        set_login(&file, "content", true, &run).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+        assert!(starts_at_login(&file, &run));
+        set_login(&file, "content", false, &run).unwrap();
+        // Still there for the service that runs now.
+        assert!(is_set_up(&file));
+        let expected = [
+            "daemon-reload",
+            "enable copyferry.service",
+            "is-enabled --quiet copyferry.service",
+            "disable copyferry.service",
+        ];
+        assert_eq!(*calls.borrow(), expected);
+        // systemd answers `is-enabled` with a failure.
+        assert!(!starts_at_login(&file, &recorder(&calls, false)));
+    }
+
+    #[test]
+    fn nothing_starts_at_login_without_the_setup() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = RefCell::new(Vec::new());
+        assert!(!starts_at_login(
+            &d.path().join("x"),
+            &recorder(&calls, true)
+        ));
     }
 
     #[test]
@@ -481,7 +555,7 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let file = d.path().join("x");
         assert!(turn_on(&file, "content", &recorder(&calls, false), &|| false).is_err());
-        assert!(!is_on(&file));
+        assert!(!is_set_up(&file));
     }
 
     #[cfg(target_os = "macos")]

@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# Everything but the windows for Linux, which need the GTK development files.
+default-members = ["crates/cli", "crates/core", "crates/ffi", "crates/view"]
 resolver = "3"
 
 [workspace.package]
