@@ -25,5 +25,7 @@ set -eu
 cd ~/.cache/copyferry-build/src
 export PATH="\$HOME/.cargo/bin:\$PATH" CARGO_TARGET_DIR="\$HOME/.cache/copyferry-build/target"
 for v in \$(systemctl --user show-environment | grep -E '^(DISPLAY|XAUTHORITY)='); do export "\$v"; done
+PKG_CONFIG=\$(sh scripts/linux-gtk.sh)
+[ -z "\$PKG_CONFIG" ] && unset PKG_CONFIG || export PKG_CONFIG
 exec cargo $quoted </dev/null
 EOF

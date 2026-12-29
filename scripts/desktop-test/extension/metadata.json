@@ -1,0 +1,6 @@
+{
+  "uuid": "copyferry-test@localhost",
+  "name": "copyferry test",
+  "description": "Remote control for the private test desktop. Never install this.",
+  "shell-version": ["46", "47", "48", "49", "50", "51"]
+}
