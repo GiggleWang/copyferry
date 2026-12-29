@@ -31,6 +31,7 @@ pub struct Engine {
     /// About the latest copy. Cleared by the next one that is recorded.
     notice: Option<String>,
     own_write: Option<([u8; 32], i64)>,
+    revision: u64,
     last_prune: i64,
     last_seen: i64,
     /// From this time on, the clock is trusted.
@@ -56,10 +57,16 @@ impl Engine {
             trouble: Some("正在连接".into()),
             notice: None,
             own_write: None,
+            revision: 0,
             last_prune: i64::MIN,
             last_seen: now,
             steady_from: now + STEADY,
         })
+    }
+
+    /// Differs after anything a person could see has changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn on_event(&mut self, e: ClipEvent, now: i64) {
@@ -73,9 +80,10 @@ impl Engine {
                     Skip::TimedOut => "来源应用没有及时给出内容，未记录",
                     _ => return,
                 };
-                if !self.config.paused(now) {
-                    self.notice = Some(notice.into());
+                if self.config.paused(now) {
+                    return;
                 }
+                self.notice = Some(notice.into());
             }
             ClipEvent::Copied { content, app } => {
                 if self.config.paused(now)
@@ -90,11 +98,26 @@ impl Engine {
                     .map(|e| format!("未能记录：{e}"));
             }
         }
+        self.revision += 1;
     }
 
     pub fn handle(&mut self, r: Request, now: i64) -> Reply {
-        self.answer(r, now)
-            .unwrap_or_else(|e| Reply::Error(e.to_string()))
+        let looks_only = matches!(
+            r,
+            Request::List { .. }
+                | Request::Search { .. }
+                | Request::Show { .. }
+                | Request::Thumbnail { .. }
+                | Request::Settings
+                | Request::Status
+        );
+        let reply = self
+            .answer(r, now)
+            .unwrap_or_else(|e| Reply::Error(e.to_string()));
+        if !looks_only && !matches!(reply, Reply::Error(_)) {
+            self.revision += 1;
+        }
+        reply
     }
 
     /// Call this regularly. It removes expired entries once an hour.
@@ -105,9 +128,12 @@ impl Engine {
             return;
         }
         self.last_prune = now;
-        if let Err(e) = self.history.prune(&self.limits(now), now) {
-            self.notice = Some(format!("未能清理历史：{e}"));
+        match self.history.prune(&self.limits(now), now) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) => self.notice = Some(format!("未能清理历史：{e}")),
         }
+        self.revision += 1;
     }
 
     fn record(&mut self, content: &Content, now: i64) -> Result<()> {
@@ -180,16 +206,33 @@ impl Engine {
             }))?,
             Request::Resume => self.pause_until(None)?,
             Request::Status => Reply::Status(self.status(now)?),
+            Request::Thumbnail { id } => match self.history.thumbnail(id)? {
+                None => missing(id),
+                Some(png) => Reply::Image {
+                    png_base64: BASE64.encode(png),
+                },
+            },
+            Request::Settings => Reply::Settings(self.config.settings()),
+            Request::Configure(settings) => {
+                self.change_config(|c| c.apply(settings))?;
+                self.history.prune(&self.limits(now), now)?;
+                Reply::Done
+            }
         })
     }
 
     fn pause_until(&mut self, until: Option<i64>) -> Result<Reply> {
+        self.change_config(|c| c.paused_until = until)?;
+        Ok(Reply::Done)
+    }
+
+    fn change_config(&mut self, change: impl FnOnce(&mut Config)) -> Result<()> {
         // Start from the file, to keep settings edited since we read it.
         let mut config = Config::load(&self.dir)?;
-        config.paused_until = until;
+        change(&mut config);
         config.save(&self.dir)?;
         self.config = config;
-        Ok(Reply::Done)
+        Ok(())
     }
 
     fn status(&self, now: i64) -> Result<Status> {
@@ -231,6 +274,7 @@ mod tests {
     use crate::clipboard::FakeClipboard;
     use crate::content::{self, tests::encode};
     use crate::history::Entry;
+    use crate::protocol::Settings;
 
     const MIN: i64 = 60_000;
 
@@ -492,5 +536,119 @@ mod tests {
         assert_eq!(previews(&mut e).len(), 1);
         e.tick(8 * DAY + 11 * MIN);
         assert_eq!(previews(&mut e).len(), 0);
+    }
+
+    #[test]
+    fn every_change_is_counted() {
+        let (_d, mut e, _) = engine();
+        let changes = |e: &mut Engine, act: &dyn Fn(&mut Engine)| {
+            let before = e.revision();
+            act(e);
+            e.revision() != before
+        };
+        assert!(changes(&mut e, &|e| e.on_event(ClipEvent::Available, 1)));
+        assert!(changes(&mut e, &|e| e.on_event(copied("a", None), 1)));
+        assert!(changes(&mut e, &|e| {
+            e.on_event(ClipEvent::Skipped(Skip::TooLarge), 1);
+        }));
+        let a = id(&mut e, "a");
+        for r in [
+            Request::Pin { id: a, on: true },
+            Request::Copy { id: a },
+            Request::Pause { minutes: None },
+            Request::Resume,
+            Request::Delete { id: a },
+            Request::Clear { all: true },
+        ] {
+            let name = format!("{r:?}");
+            assert!(changes(&mut e, &|e| drop(e.handle(r.clone(), 2))), "{name}");
+        }
+        for r in [
+            Request::List { limit: 1 },
+            Request::Status,
+            Request::Settings,
+            Request::Delete { id: 99 },
+        ] {
+            let name = format!("{r:?}");
+            assert!(
+                !changes(&mut e, &|e| drop(e.handle(r.clone(), 2))),
+                "{name}"
+            );
+        }
+        assert!(!changes(&mut e, &|e| {
+            e.on_event(ClipEvent::Skipped(Skip::Files), 3);
+        }));
+        assert!(!changes(&mut e, &|e| e.tick(3)));
+    }
+
+    #[test]
+    fn thumbnail_is_small_and_missing_id_fails() {
+        let (_d, mut e, _) = engine();
+        let png = encode(600, 300, image::ImageFormat::Png);
+        let content = content::image(&png).unwrap();
+        e.on_event(ClipEvent::Copied { content, app: None }, 1);
+        let id = entries(&mut e)[0].id;
+        let Reply::Image { png_base64 } = e.handle(Request::Thumbnail { id }, 2) else {
+            panic!()
+        };
+        let small = image::load_from_memory(&BASE64.decode(png_base64).unwrap()).unwrap();
+        assert_eq!((small.width(), small.height()), (256, 128));
+        assert!(matches!(
+            e.handle(Request::Thumbnail { id: 99 }, 2),
+            Reply::Error(_)
+        ));
+    }
+
+    fn settings(e: &mut Engine) -> Settings {
+        match e.handle(Request::Settings, 0) {
+            Reply::Settings(s) => s,
+            _ => panic!("expected settings"),
+        }
+    }
+
+    #[test]
+    fn configure_applies_at_once_and_keeps_the_pause() {
+        let (d, mut e, _) = engine();
+        for (i, s) in ["a", "b", "c"].iter().enumerate() {
+            e.on_event(copied(s, None), i as i64);
+        }
+        e.handle(Request::Pause { minutes: None }, 5);
+        let mut s = settings(&mut e);
+        assert_eq!((s.retention_days, s.max_entries), (7, 500));
+        s.max_entries = 2;
+        s.ignored_apps = vec!["x.y".into()];
+        assert!(is_done(e.handle(Request::Configure(s.clone()), 6)));
+        assert_eq!(previews(&mut e), ["c", "b"]);
+        assert_eq!(status(&mut e, 6).paused_until, Some(i64::MAX));
+        e.handle(Request::Resume, 7);
+        e.on_event(copied("d", Some("x.y")), 8);
+        assert_eq!(previews(&mut e), ["c", "b"]);
+        drop(e);
+        let (mut e, _) = start(d.path());
+        assert_eq!(settings(&mut e), s);
+    }
+
+    #[test]
+    fn configure_rejects_zero() {
+        let (_d, mut e, _) = engine();
+        e.on_event(copied("a", None), 1);
+        let good = settings(&mut e);
+        for bad in [
+            Settings {
+                max_entries: 0,
+                ..good.clone()
+            },
+            Settings {
+                retention_days: 0,
+                ..good.clone()
+            },
+        ] {
+            assert!(matches!(
+                e.handle(Request::Configure(bad), 2),
+                Reply::Error(_)
+            ));
+        }
+        assert_eq!(settings(&mut e), good);
+        assert_eq!(previews(&mut e), ["a"]);
     }
 }

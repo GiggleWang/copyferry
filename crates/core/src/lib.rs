@@ -8,6 +8,7 @@ mod fsutil;
 pub mod history;
 pub mod ipc;
 pub mod protocol;
+pub mod service;
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;

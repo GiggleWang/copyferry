@@ -36,6 +36,12 @@ pub enum Request {
     },
     Resume,
     Status,
+    /// A small image for lists.
+    Thumbnail {
+        id: i64,
+    },
+    Settings,
+    Configure(Settings),
 }
 
 // No Debug: replies carry clipboard content, which must not reach logs.
@@ -48,7 +54,17 @@ pub enum Reply {
     Done,
     Cleared(usize),
     Status(Status),
+    Settings(Settings),
     Error(String),
+}
+
+/// What people can change. Applies at once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub retention_days: u32,
+    pub max_entries: usize,
+    pub max_image_mb: u64,
+    pub ignored_apps: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_private;
 use crate::history::Limits;
+use crate::protocol::Settings;
 use crate::{Error, Result};
 
 const FILE: &str = "config.toml";
@@ -53,19 +54,43 @@ impl Config {
         };
         let config: Self =
             toml::from_str(&text).map_err(|e| Error::Config(format!("{FILE}：{e}")))?;
-        // Zero would erase the whole history at once.
+        config.check()?;
+        Ok(config)
+    }
+
+    /// Zero would erase the whole history at once.
+    fn check(&self) -> Result<()> {
         for (name, zero) in [
-            ("retention_days", config.retention_days == 0),
-            ("max_entries", config.max_entries == 0),
+            ("retention_days", self.retention_days == 0),
+            ("max_entries", self.max_entries == 0),
         ] {
             if zero {
                 return Err(Error::Config(format!("{FILE}：{name} 不能为 0")));
             }
         }
-        Ok(config)
+        Ok(())
     }
 
+    /// The part that people change in the settings window.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            retention_days: self.retention_days,
+            max_entries: self.max_entries,
+            max_image_mb: self.max_image_mb,
+            ignored_apps: self.ignored_apps.clone(),
+        }
+    }
+
+    pub fn apply(&mut self, s: Settings) {
+        self.retention_days = s.retention_days;
+        self.max_entries = s.max_entries;
+        self.max_image_mb = s.max_image_mb;
+        self.ignored_apps = s.ignored_apps;
+    }
+
+    /// Refuses settings that `load` would refuse.
     pub fn save(&self, dir: &Path) -> Result<()> {
+        self.check()?;
         let text = toml::to_string(self).map_err(|e| Error::Config(format!("{FILE}：{e}")))?;
         write_private(&dir.join(FILE), text.as_bytes())
     }

@@ -217,6 +217,22 @@ impl History {
         })
     }
 
+    /// A small PNG. `None` for text and for missing entries.
+    pub fn thumbnail(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        let digest = self
+            .db
+            .query_row(
+                "SELECT digest FROM entries WHERE id = ?1 AND kind = 'image'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match digest {
+            Some(digest) => Ok(Some(std::fs::read(self.image_paths(&digest).1)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn set_pinned(&mut self, id: i64, on: bool) -> Result<bool> {
         let n = self.db.execute(
             "UPDATE entries SET pinned = ?2 WHERE id = ?1",

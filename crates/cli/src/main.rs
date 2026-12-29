@@ -166,14 +166,14 @@ fn run(command: Command) -> Result<()> {
         #[cfg(feature = "test-util")]
         Command::Daemon {
             fake_clipboard: true,
-        } => daemon::run(|events| {
+        } => daemon::run(Box::new(|events| {
             use copyferry_core::clipboard::{ClipEvent, FakeClipboard};
             let _ = events.send(ClipEvent::Available);
             // A closed channel means that the clipboard thread died.
             std::mem::forget(events);
             Box::new(FakeClipboard::default())
-        }),
-        Command::Daemon { .. } => daemon::run(system_clipboard::start),
+        })),
+        Command::Daemon { .. } => daemon::run(Box::new(system_clipboard::start)),
     }
 }
 

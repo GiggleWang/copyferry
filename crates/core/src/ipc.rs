@@ -5,16 +5,15 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use crate::engine::Engine;
 use crate::fsutil::private_file;
 use crate::protocol::{Reply, Request};
-use crate::{Error, Result, now_ms};
+use crate::{Error, Result};
 
 const SOCKET: &str = "copyferry.sock";
 const LOCK: &str = "copyferry.lock";
@@ -27,6 +26,9 @@ const STOP_CHECK: Timespec = Timespec {
     tv_sec: 1,
     tv_nsec: 0,
 };
+
+/// What the server does with a request. Called from many threads.
+pub type Answer = dyn Fn(Request) -> Reply + Send + Sync;
 
 /// The only server for a data directory, for as long as it exists.
 pub struct Server {
@@ -60,7 +62,7 @@ impl Server {
     }
 
     /// Serves clients, each on its own thread, until `stop` is set.
-    pub fn run(self, engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>) -> Result<()> {
+    pub fn run(self, answer: Arc<Answer>, stop: Arc<AtomicBool>) -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
             let mut ready = [PollFd::new(&self.listener, PollFlags::IN)];
             match poll(&mut ready, Some(&STOP_CHECK)) {
@@ -74,8 +76,8 @@ impl Server {
                 continue;
             };
             if is_same_user(&stream) {
-                let engine = engine.clone();
-                let _ = std::thread::Builder::new().spawn(move || serve(&stream, &engine));
+                let answer = answer.clone();
+                let _ = std::thread::Builder::new().spawn(move || serve(&stream, &*answer));
             }
         }
         Ok(())
@@ -104,7 +106,7 @@ fn is_same_user(stream: &UnixStream) -> bool {
 }
 
 /// Answers one client until it leaves, goes silent or sends too much.
-fn serve(stream: &UnixStream, engine: &Mutex<Engine>) {
+fn serve(stream: &UnixStream, answer: &Answer) {
     let timeouts = stream
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(IDLE)))
@@ -126,10 +128,7 @@ fn serve(stream: &UnixStream, engine: &Mutex<Engine>) {
             Reply::Error("请求过长".into())
         } else {
             match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => engine
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .handle(request, now_ms()),
+                Ok(request) => answer(request),
                 Err(_) => Reply::Error("无法识别的请求".into()),
             }
         };
@@ -137,6 +136,11 @@ fn serve(stream: &UnixStream, engine: &Mutex<Engine>) {
             return;
         }
     }
+}
+
+/// Makes a server look at its `stop` flag now.
+pub(crate) fn wake(dir: &Path) {
+    let _ = UnixStream::connect(dir.join(SOCKET));
 }
 
 fn send(mut stream: &UnixStream, message: &impl serde::Serialize) -> std::io::Result<()> {
@@ -170,7 +174,10 @@ mod tests {
     use super::*;
     use crate::clipboard::{ClipEvent, FakeClipboard};
     use crate::content::{Content, tests::noise};
+    use crate::engine::Engine;
+    use crate::now_ms;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
 
     struct Running {
         dir: tempfile::TempDir,
@@ -188,7 +195,8 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let server = Server::bind(dir.path()).unwrap();
             let (e, s) = (engine.clone(), stop.clone());
-            let thread = Some(std::thread::spawn(move || server.run(e, s)));
+            let answer = Arc::new(move |r| e.lock().unwrap().handle(r, now_ms()));
+            let thread = Some(std::thread::spawn(move || server.run(answer, s)));
             Self {
                 dir,
                 engine,
