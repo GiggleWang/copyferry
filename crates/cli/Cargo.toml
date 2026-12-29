@@ -13,6 +13,7 @@ test-util = ["copyferry-core/test-util"]
 base64.workspace = true
 clap.workspace = true
 copyferry-core = { path = "../core" }
+copyferry-view = { path = "../view" }
 jiff.workspace = true
 rustix.workspace = true
 serde_json.workspace = true

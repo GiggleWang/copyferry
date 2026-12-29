@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -18,6 +18,9 @@ use crate::{Error, Result, now_ms};
 /// How often expired entries are looked for. The engine decides when to act.
 const TICK: Duration = Duration::from_secs(10 * 60);
 
+/// How long a client waits at most. Less than the timeout of a connection.
+const WAIT: Duration = Duration::from_secs(20);
+
 pub type StartClipboard = Box<dyn FnOnce(Sender<ClipEvent>) -> Box<dyn Clipboard>>;
 
 pub struct Service {
@@ -27,11 +30,13 @@ pub struct Service {
     shared: Arc<Shared>,
     server: Option<JoinHandle<Result<()>>>,
     stop: Arc<AtomicBool>,
+    news: Arc<News>,
 }
 
 struct Shared {
     engine: Mutex<Engine>,
     on_change: Box<dyn Fn() + Send + Sync>,
+    news: Arc<News>,
     /// The recording thread ended although nobody asked it to.
     lost: AtomicBool,
 }
@@ -43,12 +48,60 @@ impl Shared {
             let mut engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
             let before = engine.revision();
             let result = act(&mut engine);
-            (result, engine.revision() != before)
+            let after = engine.revision();
+            if after != before {
+                self.news.set(after);
+            }
+            (result, after != before)
         };
         if changed {
             (self.on_change)();
         }
         result
+    }
+}
+
+/// The latest revision, for clients that wait for the next one.
+struct News {
+    /// `None` after the end of the service.
+    revision: Mutex<Option<u64>>,
+    changed: Condvar,
+    /// The time of the start, so that a restart does not repeat a number.
+    base: u64,
+}
+
+impl News {
+    fn new(base: u64) -> Self {
+        Self {
+            revision: Mutex::new(Some(base)),
+            changed: Condvar::new(),
+            base,
+        }
+    }
+
+    fn set(&self, revision: u64) {
+        self.replace(Some(self.base + revision));
+    }
+
+    fn end(&self) {
+        self.replace(None);
+    }
+
+    fn replace(&self, revision: Option<u64>) {
+        *self.revision.lock().unwrap_or_else(PoisonError::into_inner) = revision;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, known: u64) -> Reply {
+        let revision = self.revision.lock().unwrap_or_else(PoisonError::into_inner);
+        let (revision, _) = self
+            .changed
+            .wait_timeout_while(revision, WAIT, |r| *r == Some(known))
+            .unwrap_or_else(PoisonError::into_inner);
+        match *revision {
+            Some(revision) => Reply::Revision(revision),
+            None => Reply::Error(Error::NotRunning.to_string()),
+        }
     }
 }
 
@@ -65,7 +118,9 @@ impl Service {
         let (events, inbox) = channel();
         let mut engine = Engine::new(dir, device_name(), clipboard(events), now_ms())?;
         engine.host = host;
+        let news = Arc::new(News::new(now_ms().max(0) as u64));
         let shared = Arc::new(Shared {
+            news: news.clone(),
             engine: Mutex::new(engine),
             on_change: Box::new(on_change),
             lost: AtomicBool::new(false),
@@ -76,9 +131,12 @@ impl Service {
         std::thread::spawn(move || record(&alarm.0, &inbox));
 
         let weak = Arc::downgrade(&shared);
-        let answer = Arc::new(move |request| match weak.upgrade() {
-            Some(shared) => shared.with(|e| e.handle(request, now_ms())),
-            None => Reply::Error(Error::NotRunning.to_string()),
+        // Waiting must not keep the history open.
+        let to_come = news.clone();
+        let answer = Arc::new(move |request| match (request, weak.upgrade()) {
+            (Request::Wait { revision }, _) => to_come.wait(revision),
+            (request, Some(shared)) => shared.with(|e| e.handle(request, now_ms())),
+            (_, None) => Reply::Error(Error::NotRunning.to_string()),
         });
         let stopping = stop.clone();
         let server = std::thread::spawn(move || server.run(answer, stopping));
@@ -87,6 +145,7 @@ impl Service {
             shared,
             server: Some(server),
             stop,
+            news,
         })
     }
 
@@ -110,6 +169,7 @@ impl Service {
             return Ok(());
         };
         self.stop.store(true, Ordering::Release);
+        self.news.end();
         ipc::wake(&self.dir);
         server
             .join()
@@ -207,6 +267,59 @@ mod tests {
             content: content::text(s.into()).unwrap(),
             app: None,
         }
+    }
+
+    fn wait(dir: &Path, revision: u64) -> u64 {
+        match crate::ipc::call(dir, &Request::Wait { revision }) {
+            Ok(Reply::Revision(r)) => r,
+            Ok(Reply::Error(e)) => panic!("{e}"),
+            Err(e) => panic!("{e}"),
+            _ => panic!("unexpected reply"),
+        }
+    }
+
+    #[test]
+    fn waiting_ends_with_a_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (service, events, _) = start(d.path()).unwrap();
+        let first = wait(d.path(), 0);
+        let started = Instant::now();
+        let second = std::thread::scope(|s| {
+            let waiting = s.spawn(|| wait(d.path(), first));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished(), "nothing has changed yet");
+            // Others are served meanwhile.
+            service.handle(Request::Status);
+            events.send(copied("a")).unwrap();
+            waiting.join().unwrap()
+        });
+        assert_ne!(first, second);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // A client that missed a change hears of it at once.
+        assert_eq!(wait(d.path(), first), second);
+        // Numbers are not reused after a restart.
+        service.stop().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let (_service, _events, _) = start(d.path()).unwrap();
+        assert!(![first, second].contains(&wait(d.path(), 0)));
+    }
+
+    #[test]
+    fn waiting_does_not_delay_the_end() {
+        let d = tempfile::tempdir().unwrap();
+        let (service, _events, _) = start(d.path()).unwrap();
+        let first = wait(d.path(), 0);
+        std::thread::scope(|s| {
+            let waiting =
+                s.spawn(|| crate::ipc::call(d.path(), &Request::Wait { revision: first }));
+            std::thread::sleep(Duration::from_millis(200));
+            let started = Instant::now();
+            service.stop().unwrap();
+            let reply = waiting.join().unwrap();
+            assert!(!matches!(reply, Ok(Reply::Revision(_))), "it ended");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        });
+        assert!(start(d.path()).is_ok(), "everything was released");
     }
 
     #[test]

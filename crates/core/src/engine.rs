@@ -113,6 +113,7 @@ impl Engine {
                 | Request::Thumbnail { .. }
                 | Request::Settings
                 | Request::Status
+                | Request::Wait { .. }
         );
         let reply = self
             .answer(r, now)
@@ -215,6 +216,8 @@ impl Engine {
                     png_base64: BASE64.encode(png),
                 },
             },
+            // The service waits. The engine only knows the present.
+            Request::Wait { .. } => Reply::Revision(self.revision),
             Request::Settings => Reply::Settings(self.config.settings()),
             Request::Configure(settings) => {
                 self.change_config(|c| c.apply(settings))?;

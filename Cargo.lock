@@ -187,6 +187,7 @@ dependencies = [
  "base64",
  "clap",
  "copyferry-core",
+ "copyferry-view",
  "image",
  "jiff",
  "rustix",
@@ -228,6 +229,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "copyferry-view"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "copyferry-core",
+ "image",
+ "jiff",
+ "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]

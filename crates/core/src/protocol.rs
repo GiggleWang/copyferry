@@ -42,6 +42,11 @@ pub enum Request {
     },
     Settings,
     Configure(Settings),
+    /// Answered as soon as something visible differs from `revision`, or after
+    /// a while in any case. Start with 0.
+    Wait {
+        revision: u64,
+    },
 }
 
 // No Debug: replies carry clipboard content, which must not reach logs.
@@ -55,6 +60,7 @@ pub enum Reply {
     Cleared(usize),
     Status(Status),
     Settings(Settings),
+    Revision(u64),
     Error(String),
 }
 

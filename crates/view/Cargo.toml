@@ -1,0 +1,17 @@
+[package]
+name = "copyferry-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+copyferry-core = { path = "../core" }
+jiff.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+copyferry-core = { path = "../core", features = ["test-util"] }
+image.workspace = true
+tempfile.workspace = true

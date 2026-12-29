@@ -3,6 +3,7 @@
 use copyferry_core::content::Kind;
 use copyferry_core::history::Entry;
 use copyferry_core::protocol::Status;
+use copyferry_view::wording::size;
 use jiff::{Timestamp, tz::TimeZone};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -75,16 +76,6 @@ fn time(ms: i64, tz: &TimeZone) -> String {
     match Timestamp::from_millisecond(ms) {
         Ok(t) => tz.to_datetime(t).strftime("%m-%d %H:%M").to_string(),
         Err(_) => "--".to_owned(),
-    }
-}
-
-fn size(bytes: u64) -> String {
-    let b = bytes as f64;
-    match bytes {
-        0..1_000 => format!("{bytes} B"),
-        1_000..1_000_000 => format!("{:.0} KB", b / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", b / 1e6),
-        _ => format!("{:.1} GB", b / 1e9),
     }
 }
 
@@ -181,15 +172,6 @@ mod tests {
         (e.width, e.height, e.bytes) = (Some(600), Some(300), 1_234_567);
         let out = table(&[e], None, &TimeZone::UTC);
         assert!(out.contains("图片 600×300 · 1.2 MB"), "{out}");
-    }
-
-    #[test]
-    fn sizes_are_readable() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(999), "999 B");
-        assert_eq!(size(12_300), "12 KB");
-        assert_eq!(size(1_260_000), "1.3 MB");
-        assert_eq!(size(2_000_000_000), "2.0 GB");
     }
 
     #[test]
