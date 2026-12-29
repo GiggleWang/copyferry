@@ -30,6 +30,10 @@ use crate::{Error, Result};
 
 /// How long a program may be silent while we read a copy from it.
 const READ_STALL: Duration = Duration::from_secs(5);
+/// How long to wait before asking the same again. xclip, for one, forgets
+/// questions that come while somebody else is reading, such as the desktop.
+/// Producing the content may take a while, listing the types should not.
+const ASK_AGAIN: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
 /// Limit for reading one copy, from the first question to the last byte.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a program may pause while fetching our content in pieces.
@@ -64,6 +68,10 @@ x11rb::atom_manager! {
         IN_1: b"COPYFERRY_IN_1",
         IN_2: b"COPYFERRY_IN_2",
         IN_3: b"COPYFERRY_IN_3",
+        IN_4: b"COPYFERRY_IN_4",
+        IN_5: b"COPYFERRY_IN_5",
+        IN_6: b"COPYFERRY_IN_6",
+        IN_7: b"COPYFERRY_IN_7",
     }
 }
 
@@ -204,18 +212,27 @@ struct Own {
 /// One copy being read from another program.
 struct Reading {
     property: Atom,
+    /// Where answers to the same question, asked before, may still arrive.
+    earlier: Vec<Atom>,
     target: Atom,
     time: Timestamp,
     /// For the whole copy.
     deadline: Instant,
     /// For the next sign of life.
     stalled: Instant,
+    /// When to repeat the question, if it may have got lost.
+    again: Option<Instant>,
     step: Step,
 }
 
 impl Reading {
     fn due(&self) -> Instant {
         self.deadline.min(self.stalled)
+    }
+
+    /// When something has to be done.
+    fn next(&self) -> Instant {
+        self.again.map_or(self.due(), |t| t.min(self.due()))
     }
 }
 
@@ -355,7 +372,7 @@ impl Session {
                 .sending
                 .iter()
                 .map(|s| s.deadline)
-                .chain(self.reading.as_ref().map(Reading::due))
+                .chain(self.reading.as_ref().map(Reading::next))
                 .min();
             wait(Some(self.conn.stream()), woken, deadline)?;
         }
@@ -372,10 +389,19 @@ impl Session {
             }
             Event::SelectionNotify(e) => {
                 let current = self.reading.take_if(|r| {
-                    e.selection == self.selection && (e.target, e.time) == (r.target, r.time)
+                    e.selection == self.selection
+                        && (e.target, e.time) == (r.target, r.time)
+                        // After that, only an answer to asking twice.
+                        && !matches!(r.step, Step::Chunks(..))
                 });
                 match current {
-                    Some(r) if e.property == r.property => self.answered(r)?,
+                    Some(mut r) if e.property == r.property || r.earlier.contains(&e.property) => {
+                        // Whichever answer comes first is good.
+                        r.property = e.property;
+                        r.earlier.clear();
+                        r.again = None;
+                        self.answered(r)?;
+                    }
                     Some(r) if e.property == x11rb::NONE => self.skip(Skip::Invalid, &r)?,
                     other => self.reading = other.or(self.reading.take()),
                 }
@@ -411,17 +437,24 @@ impl Session {
 
     fn ask(&mut self, target: Atom, time: Timestamp, deadline: Instant, step: Step) -> X<()> {
         let a = &self.atoms;
-        let property = [a.IN_0, a.IN_1, a.IN_2, a.IN_3][self.reads % 4];
+        let slots = [
+            a.IN_0, a.IN_1, a.IN_2, a.IN_3, a.IN_4, a.IN_5, a.IN_6, a.IN_7,
+        ];
+        let property = slots[self.reads % slots.len()];
         self.reads += 1;
         self.conn.delete_property(self.window, property)?;
         self.conn
             .convert_selection(self.window, self.selection, target, property, time)?;
+        let now = Instant::now();
+        let patience = ASK_AGAIN[usize::from(!matches!(step, Step::Targets))];
         self.reading = Some(Reading {
             property,
+            earlier: Vec::new(),
             target,
             time,
             deadline,
-            stalled: Instant::now() + READ_STALL,
+            stalled: now + READ_STALL,
+            again: Some(now + patience),
             step,
         });
         Ok(())
@@ -448,10 +481,8 @@ impl Session {
                 };
             }
             Step::Data(format) => format,
-            Step::Chunks(..) => {
-                self.reading = Some(r);
-                return Ok(());
-            }
+            // Nothing more is asked then.
+            Step::Chunks(..) => return Ok(()),
         };
         // Look at the size before fetching anything.
         let head = self
@@ -524,6 +555,16 @@ impl Session {
         self.sending.retain(|s| s.deadline > now);
         if let Some(r) = self.reading.take_if(|r| r.due() <= now) {
             self.skip(Skip::TimedOut, &r)?;
+        }
+        let lost = |r: &mut Reading| r.again.is_some_and(|t| t <= now);
+        if let Some(mut r) = self.reading.take_if(lost) {
+            self.ask(r.target, r.time, r.deadline, r.step)?;
+            if let Some(new) = &mut self.reading {
+                // Asking again does not give it more time.
+                new.stalled = r.stalled;
+                r.earlier.push(r.property);
+                new.earlier = r.earlier;
+            }
         }
         Ok(())
     }
@@ -710,6 +751,11 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Behaviour {
         Silent,
+        /// Misses the first question of each kind, like xclip while somebody
+        /// else is reading from it.
+        Busy,
+        /// Takes this long to answer with a short text.
+        Slow(Duration),
         Offers(&'static [&'static str]),
         /// Sends text in pieces of 1000 bytes with a pause before each. Leaves
         /// after `sent` pieces without marking the end when `leaves` is set.
@@ -754,13 +800,31 @@ mod tests {
             .unwrap();
         conn.flush().unwrap();
         let mut done = 0;
+        let mut missed = Vec::new();
         while !stopped.load(Ordering::Relaxed) {
             let Some(event) = conn.poll_for_event().unwrap() else {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             };
+            if let (Event::SelectionRequest(e), Behaviour::Busy) = (&event, behaviour)
+                && !missed.contains(&e.target)
+            {
+                missed.push(e.target);
+                continue;
+            }
+            let behaviour = match behaviour {
+                Behaviour::Busy => Behaviour::Pieces {
+                    sent: 1,
+                    pause: Duration::ZERO,
+                    leaves: false,
+                },
+                other => other,
+            };
             match (event, behaviour) {
-                (Event::SelectionRequest(e), Behaviour::Offers(_) | Behaviour::Pieces { .. }) => {
+                (
+                    Event::SelectionRequest(e),
+                    Behaviour::Offers(_) | Behaviour::Pieces { .. } | Behaviour::Slow(_),
+                ) => {
                     let names = match behaviour {
                         Behaviour::Offers(names) => names,
                         _ => &["UTF8_STRING"][..],
@@ -776,6 +840,10 @@ mod tests {
                             &list,
                         )
                         .unwrap();
+                    } else if let Behaviour::Slow(pause) = behaviour {
+                        std::thread::sleep(pause);
+                        conn.change_property8(PropMode::REPLACE, to, property, e.target, b"slow")
+                            .unwrap();
                     } else {
                         let watch =
                             ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
@@ -902,6 +970,26 @@ mod tests {
         let _owner = RawOwner::new(&s, Behaviour::Silent);
         assert_eq!(reader.next(4000), None);
         assert_eq!(reader.next(2000), Some(ClipEvent::Skipped(Skip::TimedOut)));
+    }
+
+    #[test]
+    fn a_question_that_got_lost_is_asked_again() {
+        let Some(env) = display() else { return };
+        let s = selection();
+        let reader = Side::new(&env, &s);
+        let _owner = RawOwner::new(&s, Behaviour::Busy);
+        assert_eq!(reader.next(4000), copied(&text(&"x".repeat(1000))));
+        assert_eq!(reader.next(300), None, "reported once");
+    }
+
+    #[test]
+    fn asking_again_does_not_disturb_a_slow_program() {
+        let Some(env) = display() else { return };
+        let s = selection();
+        let reader = Side::new(&env, &s);
+        let _owner = RawOwner::new(&s, Behaviour::Slow(Duration::from_secs(2)));
+        assert_eq!(reader.next(2600), copied(&text("slow")), "the first answer");
+        assert_eq!(reader.next(4000), None, "reported once");
     }
 
     #[test]
