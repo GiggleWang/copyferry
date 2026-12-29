@@ -6,6 +6,7 @@
     /// Test builds never touch the real clipboard, history or login items.
     ///   Copyferry                   runs with made-up entries
     ///   Copyferry --render <dir>    draws every window into image files, and quits
+    ///   Copyferry --measure         prints memory and opening times, and quits
     @MainActor
     enum Fake {
         private static let dir = URL(filePath: "/tmp/copyferry-fake-\(getpid())")
@@ -25,6 +26,15 @@
 
         static func takesOver() -> Bool {
             let arguments = CommandLine.arguments
+            if arguments.contains("--measure") {
+                Task {
+                    await measure()
+                    Core.shared.stop()
+                    try? FileManager.default.removeItem(at: dir)
+                    NSApp.terminate(nil)
+                }
+                return true
+            }
             guard let i = arguments.firstIndex(of: "--render"), i + 1 < arguments.count else {
                 return false
             }
@@ -89,6 +99,81 @@
             controller.view.frame.size = HistoryWindow.size
             await window(name, out, controller)
             model.close()
+        }
+
+        /// A full history: 460 texts and 40 screenshots.
+        private static func measure() async {
+            func report(_ what: String) {
+                var info = task_vm_info_data_t()
+                var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / 4)
+                _ = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                    }
+                }
+                print("\(what): \(info.phys_footprint / 1_000_000) MB")
+            }
+            // Prepared by another start, so that it does not count here.
+            let colors: [NSColor] = [.systemRed, .systemBlue, .systemGreen, .systemPink]
+            if !CommandLine.arguments.contains("--prepared") {
+                var items: [Any] = []
+                for i in 0..<500 {
+                    if i % 12 == 0 && i < 480 {
+                        items.append(picture(2560 - i, 1440, colors[i % 4]))
+                    } else {
+                        items.append("entry \(i) " + String(repeating: "x", count: 300))
+                    }
+                }
+                _ = await start(items: items)
+                Core.shared.stop()
+                let again = Process()
+                again.executableURL = Bundle.main.executableURL
+                again.arguments = ["--measure", "--prepared", dir.path]
+                try? again.run()
+                again.waitUntilExit()
+                return
+            }
+            do {
+                try Core.shared.startFake(
+                    dir: URL(filePath: CommandLine.arguments.last!), items: [])
+            } catch {
+                print(error.localizedDescription)
+                return
+            }
+            let controller = StatusController()
+            try? await Task.sleep(for: .seconds(1))
+            report("started")
+            for round in 1...10 {
+                let model = HistoryModel()
+                let started = ContinuousClock.now
+                let window = NSWindow(
+                    contentRect: NSRect(
+                        origin: NSPoint(x: -20000, y: -20000), size: HistoryWindow.size),
+                    styleMask: [.borderless], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = HistoryWindow.content(model) {}
+                window.contentView?.frame.size = HistoryWindow.size
+                window.orderFrontRegardless()
+                await model.open()
+                window.displayIfNeeded()
+                let time = started.duration(to: .now)
+                for _ in 0..<50 {
+                    window.firstResponder?.doCommand(by: #selector(NSResponder.pageDown(_:)))
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                try? await Task.sleep(for: .milliseconds(300))
+                if round == 1 || round == 10 {
+                    report("round \(round), \(model.entries.count) entries, opened in \(time), open")
+                }
+                window.orderOut(nil)
+                window.contentView = nil
+                model.close()
+                try? await Task.sleep(for: .milliseconds(200))
+                if round == 1 || round == 10 { report("round \(round), closed") }
+            }
+            try? await Task.sleep(for: .seconds(5))
+            report("five seconds later")
+            withExtendedLifetime(controller) {}
         }
 
         /// Presses keys in a window that nobody sees, and notes the effects.

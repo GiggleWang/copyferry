@@ -1,12 +1,35 @@
 # copyferry
 
-Mac 和 Linux 的剪贴板历史工具。用 Rust 编写，后台服务和命令行是同一个程序。
+Mac 和 Linux 的剪贴板历史工具。Mac 上是菜单栏软件，两个系统都有命令行。
 
-目前完成的是第 1 阶段：在每台机器上各自记录历史，用命令行查看和取用。两台之间的同步、Mac 界面和 Linux 界面在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
+目前每台机器各自记录历史。Linux 界面和两台之间的同步在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
 
-## 安装
+## Mac 软件
 
-需要 [Rust](https://rustup.rs) 1.89 或更新版本。Linux 还需要 gcc，以及 X11 或带 Xwayland 的 Wayland 桌面（GNOME 默认满足）。
+需要 Xcode 和 [Rust](https://rustup.rs) 1.89 或更新版本。
+
+```sh
+scripts/build-mac.sh         # 生成 dist/copyferry.app
+```
+
+把 `copyferry.app` 拖进「应用程序」再打开。它没有 Dock 图标，只出现在菜单栏：
+
+- 菜单里有最近 5 条，点一下就放进剪贴板，然后自己粘贴。
+- 「打开剪贴板历史」里直接输入就能搜索，上下键选择，回车复制并关闭，Esc 关闭。鼠标指向一条会显示完整内容，点击则复制并关闭。选中的一条可以置顶或删除。
+- 可以暂停记录 15 分钟、1 小时或直到手动恢复。
+- 「设置」里可以更改保留多少、忽略哪些应用、是否登录时启动，也可以清空历史。
+
+如果用过 `copyferry autostart on`，软件第一次打开时会停止并取消那个服务，自己接着记录，历史不变。软件运行时命令行照常可用，程序也在 `copyferry.app/Contents/Helpers/copyferry`。
+
+macOS 可能会询问是否允许读取剪贴板。允许后如果仍然每次都问，菜单顶部会有一行，点它可以到系统设置里改为始终允许。软件是临时签名，自己重新编译后系统可能会再问一次。
+
+系统要求：用 rustup 的 Rust 编译时是 macOS 14 或更新版本；用 Homebrew 的 Rust 编译时，只保证能在与编译机器相同或更新的 macOS 上运行。
+
+## 安装命令行
+
+Linux 目前只有命令行。Mac 上不想用菜单栏软件时也可以只装它。
+
+需要 Rust 1.89 或更新版本。Linux 还需要 gcc，以及 X11 或带 Xwayland 的 Wayland 桌面（GNOME 默认满足）。
 
 ```sh
 cargo build --release
@@ -24,7 +47,7 @@ copyferry autostart status
 
 也可以用 `copyferry daemon` 在当前终端里运行，按 Ctrl+C 停止。
 
-升级时替换程序文件，再执行一次 `copyferry autostart on`。
+升级时替换程序文件，再执行一次 `copyferry autostart on`。Mac 软件运行时，登录时启动在它的设置里更改。
 
 ## 使用
 
@@ -56,7 +79,7 @@ copyferry autostart status
 | Mac | `~/Library/Application Support/copyferry` |
 | Linux | `~/.local/share/copyferry` |
 
-设置写在该目录的 `config.toml` 里，没有这个文件时使用默认值。修改后需要重启服务。
+设置写在该目录的 `config.toml` 里，没有这个文件时使用默认值。修改后需要重启服务。Mac 软件的设置窗口改的也是这个文件，立即生效。
 
 ```toml
 retention_days = 7      # 保留天数
@@ -76,14 +99,17 @@ ignored_apps = [
 
 数据库损坏时会自动新建，原来的数据保留在同一目录的 `history.damaged-*` 和 `images.damaged-*` 中，`copyferry status` 会提示。确认不再需要后，用 `copyferry clear --all` 连同全部历史一起删除。
 
-删除全部数据：先执行 `copyferry autostart off`，再删除上面的目录。
+删除全部数据：先执行 `copyferry autostart off`，或退出 Mac 软件，再删除上面的目录。
 
 ## 开发
 
 ```sh
 cargo test --workspace --all-features
 cargo clippy --all-targets --all-features -- -D warnings
+scripts/mac.sh test                                # Mac 界面的逻辑，使用模拟剪贴板
 scripts/linux.sh test --workspace --all-features   # 在 Linux 机器上运行
 ```
 
 自动测试使用独立的剪贴板，不会读写真实的剪贴板内容。
+
+`scripts/mac.sh fake` 编译使用模拟数据的软件，最后一行是所在目录。那里的 `Copyferry --render 目录` 把每个窗口画成图片并检查按键，`Copyferry --measure` 测量内存和打开时间，窗口都在屏幕之外。

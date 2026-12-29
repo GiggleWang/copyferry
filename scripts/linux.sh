@@ -15,7 +15,7 @@ mkdir -p ~/.cache/copyferry-build/src
   rm -f "$installer"
 }
 EOF
-rsync -a --delete --exclude /target --exclude .git --exclude .superpowers ./ "$host:.cache/copyferry-build/src/"
+rsync -a --delete --exclude /target --exclude /dist --exclude '/mac/.build*' --exclude .git --exclude .superpowers ./ "$host:.cache/copyferry-build/src/"
 quoted=
 for arg in "$@"; do
   quoted="$quoted '$(printf %s "$arg" | sed "s/'/'\\\\''/g")'"
