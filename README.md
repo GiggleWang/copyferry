@@ -1,8 +1,8 @@
 # copyferry
 
-Mac 和 Linux 的剪贴板历史工具。Mac 上是菜单栏软件，两个系统都有命令行。
+Mac 和 Linux 的剪贴板历史工具。Mac 上是菜单栏软件，Linux 上是状态栏图标和窗口，两个系统都有命令行。
 
-目前每台机器各自记录历史。Linux 界面和两台之间的同步在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
+目前每台机器各自记录历史。两台之间的同步在后续阶段加入，见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
 
 ## Mac 软件
 
@@ -27,11 +27,35 @@ macOS 可能会询问是否允许读取剪贴板。允许后如果仍然每次�
 
 系统要求：用 rustup 的 Rust 编译时是 macOS 14 或更新版本；用 Homebrew 的 Rust 编译时，只保证能在与编译机器相同或更新的 macOS 上运行。
 
-## 安装命令行
+## Linux 软件
 
-Linux 目前只有命令行。Mac 上不想用菜单栏软件时也可以只装它。
+需要 [Rust](https://rustup.rs) 1.89 或更新版本、gcc、GTK 4.12 和 libadwaita 1.5 或更新版本，以及 X11 或带 Xwayland 的 Wayland 桌面。Ubuntu 24.04 起的默认桌面满足后面这些要求。
 
-需要 Rust 1.89 或更新版本。Linux 还需要 gcc，以及 X11 或带 Xwayland 的 Wayland 桌面（GNOME 默认满足）。
+```sh
+scripts/install-linux.sh     # 编译并安装到 ~/.local，不需要 sudo
+```
+
+在 Ubuntu 和 Debian 上，没有安装 GTK 开发包时，脚本会把它们下载并解压到 `~/.cache/copyferry-build/sysroot`，不改动系统。其他发行版请先安装 `gtk4` 和 `libadwaita` 的开发包。升级时更新代码后再执行一次，历史和设置不变。
+
+装好后服务立即启动，以后登录时自动启动，状态栏里会出现图标。菜单和窗口的用法与 Mac 相同，另外：
+
+- 历史窗口也可以从应用列表打开。它不会因为点到别处而关闭。
+- 「登录时启动」在设置里更改，关掉后正在运行的服务不受影响。
+- 图标需要桌面支持 StatusNotifier。Ubuntu 和 KDE 默认支持，其他 GNOME 桌面要安装 AppIndicator 扩展。没有图标时，记录、应用列表里的窗口和命令行照常可用。
+- 从图标菜单退出后不再记录，直到下次登录，或在历史窗口里点「启动」。
+
+卸载：
+
+```sh
+copyferry autostart off
+rm ~/.local/bin/copyferry ~/.local/bin/copyferry-ui
+rm ~/.local/share/applications/io.github.gigglewang.copyferry.desktop
+rm ~/.local/share/icons/hicolor/scalable/apps/io.github.gigglewang.copyferry.svg
+```
+
+## 只安装命令行
+
+不想要界面时可以只装它，不需要 GTK 开发包。Linux 上状态栏图标是服务的一部分，仍会出现，但打不开窗口。
 
 ```sh
 cargo build --release
@@ -47,7 +71,7 @@ copyferry autostart off      # 停止并取消自动启动
 copyferry autostart status
 ```
 
-也可以用 `copyferry daemon` 在当前终端里运行，按 Ctrl+C 停止。
+Linux 上加 `--keep-running` 时只改变下次登录是否启动。也可以用 `copyferry daemon` 在当前终端里运行，按 Ctrl+C 停止。
 
 升级时替换程序文件，再执行一次 `copyferry autostart on`。Mac 软件运行时，登录时启动在它的设置里更改。
 
@@ -81,7 +105,7 @@ copyferry autostart status
 | Mac | `~/Library/Application Support/copyferry` |
 | Linux | `~/.local/share/copyferry` |
 
-设置写在该目录的 `config.toml` 里，没有这个文件时使用默认值。修改后需要重启服务。Mac 软件的设置窗口改的也是这个文件，立即生效。
+设置写在该目录的 `config.toml` 里，没有这个文件时使用默认值。修改后需要重启服务。设置窗口改的也是这个文件，立即生效。
 
 ```toml
 retention_days = 7      # 保留天数
@@ -106,10 +130,11 @@ ignored_apps = [
 ## 开发
 
 ```sh
-cargo test --workspace --all-features
+cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 scripts/mac.sh test                                # Mac 界面的逻辑，使用模拟剪贴板
 scripts/linux.sh test --workspace --all-features   # 在 Linux 机器上运行
+scripts/linux-desktop.sh                           # 在 Linux 机器上一个看不见的桌面里操作界面，截图在 target/desktop
 ```
 
 自动测试使用独立的剪贴板，不会读写真实的剪贴板内容。

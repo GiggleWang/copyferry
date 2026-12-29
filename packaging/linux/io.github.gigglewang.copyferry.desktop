@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=copyferry
+GenericName=剪贴板历史
+Comment=查看、搜索和重新复制剪贴板历史
+Keywords=clipboard;history;剪贴板;历史;jiantieban;
+Exec=copyferry-ui history
+Icon=io.github.gigglewang.copyferry
+Categories=GTK;GNOME;Utility;
+StartupNotify=true
+Actions=settings;
+
+[Desktop Action settings]
+Name=设置
+Exec=copyferry-ui settings
