@@ -1585,6 +1585,15 @@ fn over_a_road(
 }
 
 #[test]
+fn a_change_shows_at_once() {
+    let (a, _b) = paired(&[1]);
+    for n in 0..300 {
+        a.configure(|s| s.text = n % 2 == 0);
+        assert_eq!(a.status().settings.text, n % 2 == 0, "change {n}");
+    }
+}
+
+#[test]
 fn a_slow_line_is_slow_but_does_not_break() {
     let (a, b, _) = over_a_road(1_000_000.0, Duration::from_secs(4), &[]);
     let content = noise(5_000_000);

@@ -947,6 +947,8 @@ impl Hub {
                 Reply::Done
             }
         };
+        // Whoever asked may look at the state next.
+        self.review();
         let _ = reply.send(now);
     }
 
