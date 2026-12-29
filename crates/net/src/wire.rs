@@ -55,6 +55,9 @@ pub struct About {
     /// Whether it takes files. The first version did not.
     #[serde(default)]
     pub files: bool,
+    /// Whether Moonlight may connect to it.
+    #[serde(default)]
+    pub stream: bool,
 }
 
 impl About {
@@ -139,10 +142,16 @@ mod tests {
             text: true,
             images: true,
             files: true,
+            stream: false,
         };
         let tidy = about.clone().tidy();
         assert_eq!(tidy.name, format!("a{}", "b".repeat(63)));
         assert_eq!(tidy.addresses.len(), 16);
+        let first = serde_json::to_value(&about).unwrap();
+        let mut first = first.as_object().unwrap().clone();
+        first.retain(|key, _| key != "files" && key != "stream");
+        let first: About = serde_json::from_value(first.into()).unwrap();
+        assert!(!first.files && !first.stream, "the first version had none");
         let nameless = About {
             name: "\n".into(),
             ..about

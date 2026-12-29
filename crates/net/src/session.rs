@@ -8,8 +8,9 @@ use iroh::{EndpointAddr, EndpointId};
 use tokio::time::timeout;
 
 use crate::code::Secret;
-use crate::lock;
+use crate::steady::Switch;
 use crate::wire::{self, About, Hello, Lines, close};
+use crate::{ground, lock, stream};
 
 /// For everything between the first packet and the end of the introductions.
 const INTRODUCTION: Duration = Duration::from_secs(5);
@@ -170,9 +171,18 @@ async fn why(conn: &Connection) -> Failure {
     }
 }
 
-/// Completes a connection from outside.
-pub async fn accept(incoming: Incoming) -> Option<Connection> {
-    timeout(INTRODUCTION, incoming).await.ok()?.ok()
+/// Completes a connection from outside. What it is for shows only then.
+pub async fn accept(at: &Endpoint, incoming: Incoming) -> Option<Connection> {
+    let steady = Switch::default();
+    let config = at
+        .create_server_config_builder(ground::alpns())
+        .set_transport_config(steady.prepare(ground::transport()));
+    let accepting = incoming.accept_with(Arc::new(config.build())).ok()?;
+    let conn = timeout(INTRODUCTION, accepting).await.ok()?.ok()?;
+    if conn.alpn() == stream::ALPN {
+        steady.turn_on(&conn);
+    }
+    Some(conn)
 }
 
 /// Answers a connection from outside. `None` if it was a stranger, who gets no

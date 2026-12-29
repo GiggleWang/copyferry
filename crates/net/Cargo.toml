@@ -19,6 +19,10 @@ n0-watcher = "1"
 netdev = "0.48"
 # The same that iroh uses, to hear about a new network or waking up.
 netwatch = "0.20.3"
+# Of iroh, for what it does not pass on: the usual reaction to losses, and the
+# mark for video, which is ours.
+noq-proto = { version = "=1.7.0", default-features = false }
+noq-udp = { version = "=1.7.0", default-features = false }
 rand = "0.10"
 rustix.workspace = true
 serde.workspace = true

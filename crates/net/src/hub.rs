@@ -24,9 +24,10 @@ use tokio::time::{sleep_until, timeout};
 use crate::choose::{Candidate, Chooser};
 use crate::clips::{self, Copy, Desk};
 use crate::code::{Code, Secret};
-use crate::files::{self, Files, Road, Roads};
+use crate::files::{Files, Road, Roads};
 use crate::ground::{self, Ground, Reach, Surroundings, label};
 use crate::session::{self, Beat, Failure, Gate, Offer, Pulse, Session, end};
+use crate::stream::{self, Streams, Way, Ways};
 use crate::wire::{self, About, Message, close};
 use crate::{Options, lock, store};
 
@@ -57,6 +58,8 @@ pub struct Pace {
     pub wish: Duration,
     /// How often to look for a change of the network that nobody reported.
     pub look: Duration,
+    /// How often a line is checked at least while a picture depends on it.
+    pub stream: Duration,
 }
 
 impl Default for Pace {
@@ -67,6 +70,7 @@ impl Default for Pace {
             retries: &[1000, 2000, 5000, 10_000, 30_000],
             wish: Duration::from_secs(5),
             look: Duration::from_secs(60),
+            stream: Duration::from_secs(1),
         }
     }
 }
@@ -148,6 +152,7 @@ pub struct Hub {
     status: Arc<Mutex<LinkStatus>>,
     desk: Arc<Desk>,
     files: Arc<Files>,
+    streams: Arc<Streams>,
     gate: Arc<Mutex<Gate>>,
     accepts: Arc<Mutex<(bool, bool)>>,
     newcomers: Arc<Semaphore>,
@@ -188,6 +193,7 @@ pub fn nobody() -> About {
         text: true,
         images: true,
         files: true,
+        stream: false,
     }
 }
 
@@ -218,6 +224,7 @@ impl Hub {
             name: options.name,
             text: settings.shares(Kind::Text),
             images: settings.shares(Kind::Image),
+            stream: settings.stream,
             ..nobody()
         };
         let accepts = (about.text, about.images);
@@ -235,6 +242,7 @@ impl Hub {
             status,
             desk,
             files,
+            streams: Arc::new(Streams::new(options.ports)),
             gate: Arc::new(Mutex::new(gate)),
             accepts: Arc::new(Mutex::new(accepts)),
             newcomers: Arc::new(Semaphore::new(MAX_NEWCOMERS)),
@@ -264,10 +272,13 @@ impl Hub {
         self.events = events;
         tokio::spawn(self.files.clone().send());
         tokio::spawn(self.files.clone().tell(self.inlet.clone()));
+        self.streams.allow(self.settings.stream);
+        tokio::spawn(self.streams.clone().run());
         let monitor = netwatch::netmon::Monitor::new().await.ok();
         let mut network = monitor.as_ref().map(|m| m.interface_state());
         self.look_around().await;
         let desk = self.desk.clone();
+        let streams = self.streams.clone();
         loop {
             self.review();
             let wake = self.act();
@@ -292,6 +303,8 @@ impl Hub {
                     None => break,
                 },
                 () = desk.fresh.notified() => self.pick_up(),
+                // Shown by the next review.
+                () = streams.news.notified() => {}
                 () = async {
                     let changed = match &mut network {
                         Some(network) => network.updated().await.is_ok(),
@@ -411,7 +424,7 @@ impl Hub {
 
     fn man(&self, ground: Ground, endpoint: Endpoint, reach: Reach) -> Post {
         let (events, gate) = (self.events.clone(), self.gate.clone());
-        let files = self.files.clone();
+        let (files, streams) = (self.files.clone(), self.streams.clone());
         let (newcomers, at, door) = (self.newcomers.clone(), ground.clone(), endpoint.clone());
         let accept = tokio::spawn(async move {
             while let Some(incoming) = door.accept().await {
@@ -420,18 +433,21 @@ impl Hub {
                     continue;
                 };
                 let (events, gate, at) = (events.clone(), gate.clone(), at.clone());
-                let files = files.clone();
+                let (files, streams) = (files.clone(), streams.clone());
+                let door = door.clone();
                 tokio::spawn(async move {
-                    let Some(conn) = session::accept(incoming).await else {
+                    let Some(conn) = session::accept(&door, incoming).await else {
                         return;
                     };
-                    if conn.alpn() == files::ALPN {
+                    if conn.alpn() != wire::ALPN {
                         drop(place);
                         let peer = lock(&gate).peer;
-                        if peer == Some(conn.remote_id()) {
-                            files.receive(at, conn).await;
-                        } else {
+                        if peer != Some(conn.remote_id()) {
                             end(&conn, close::REFUSED, b"");
+                        } else if conn.alpn() == stream::ALPN {
+                            streams.serve(at, conn).await;
+                        } else {
+                            files.receive(at, conn).await;
                         }
                         return;
                     }
@@ -489,6 +505,7 @@ impl Hub {
                 relay,
                 text,
                 images,
+                stream: self.settings.stream,
                 ..gate.about.clone()
             };
             if about == gate.about {
@@ -557,12 +574,17 @@ impl Hub {
         let mut wake = self.looked + self.pace.look;
 
         let mut lost = vec![];
+        let ping = if self.streams.is_running() {
+            self.pace.ping.min(self.pace.stream)
+        } else {
+            self.pace.ping
+        };
         for l in &mut self.live {
-            let heard = self.files.heard(&l.ground);
+            let heard = self.files.heard(&l.ground) + self.streams.heard(&l.ground);
             if heard > std::mem::replace(&mut l.heard, heard) {
                 l.pulse.heard(now);
             }
-            match l.pulse.check(now, self.pace.ping, self.pace.patience) {
+            match l.pulse.check(now, ping, self.pace.patience) {
                 Beat::Dead => lost.push(l.id),
                 Beat::Later(at) => wake = wake.min(at),
                 Beat::Ask => {
@@ -854,6 +876,7 @@ impl Hub {
             return;
         }
         self.theirs = Some(about.clone());
+        self.streams.offered(about.stream);
         let Some(id) = self.peer.as_ref().and_then(id_of) else {
             return;
         };
@@ -883,6 +906,7 @@ impl Hub {
             }
             self.give_up_copy();
             self.files.part();
+            self.streams.part();
             self.theirs = None;
         }
         lock(&self.gate).peer = peer.as_ref().and_then(id_of);
@@ -917,6 +941,7 @@ impl Hub {
             }
             LinkRequest::Configure(settings) => {
                 self.settings = settings;
+                self.streams.allow(self.settings.stream);
                 self.missing = None;
                 self.look_around().await;
                 Reply::Done
@@ -1014,21 +1039,55 @@ impl Hub {
         });
     }
 
+    /// How to open another connection next to this one.
+    fn beside(&self, l: &Live) -> Option<(Endpoint, EndpointAddr)> {
+        let post = self.posts.iter().find(|p| p.ground == l.ground)?;
+        let known = self.targets(post, None).map(|to| to.addrs);
+        // Maybe only the other side could find us. The way back is that of
+        // the connection we have.
+        let paths = l.conn.paths();
+        let used = paths.iter().map(|p| p.remote_addr().clone());
+        let to = known.into_iter().flatten().chain(used);
+        let to = EndpointAddr::from_parts(l.conn.remote_id(), to);
+        Some((post.endpoint.clone(), to))
+    }
+
+    /// Lets streams take the lines that do not need a public server.
+    fn show_ways(&self) {
+        let direct = || self.live.iter().filter(|l| !is_relayed(&l.conn));
+        let way = |l: &Live| {
+            let (endpoint, mut to) = self.beside(l)?;
+            to.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
+            Some(Way {
+                ground: l.ground.clone(),
+                endpoint,
+                to,
+            })
+        };
+        let best = direct().find(|l| Some(l.id) == self.active);
+        let ways = Ways {
+            all: direct().filter_map(way).collect(),
+            best: best.map(|l| l.ground.clone()),
+            relayed: !self.live.is_empty() && direct().next().is_none(),
+        };
+        self.streams.ways.send_if_modified(|shown| {
+            let differs = ways.differs(shown);
+            if differs {
+                *shown = ways;
+            }
+            differs
+        });
+    }
+
     /// Lets files take the line in use.
     fn show_roads(&self) {
         let active = self.live.iter().find(|l| Some(l.id) == self.active);
         let best = active.and_then(|l| {
-            let post = self.posts.iter().find(|p| p.ground == l.ground)?;
-            let known = self.targets(post, None).map(|to| to.addrs);
-            // Maybe only the other side could find us. The way back is that of
-            // the connection we have.
-            let paths = l.conn.paths();
-            let used = paths.iter().map(|p| p.remote_addr().clone());
-            let to = known.into_iter().flatten().chain(used);
+            let (endpoint, to) = self.beside(l)?;
             Some(Road {
-                ground: post.ground.clone(),
-                endpoint: post.endpoint.clone(),
-                to: EndpointAddr::from_parts(l.conn.remote_id(), to),
+                ground: l.ground.clone(),
+                endpoint,
+                to,
             })
         });
         let open = self.live.iter().map(|l| l.ground.clone()).collect();
@@ -1129,6 +1188,8 @@ impl Hub {
         let as_wished =
             wish == Line::Auto || active.as_ref().is_none_or(|a| a.line == wish && !a.relayed);
         self.missing = (!as_wished).then(|| self.missing.unwrap_or(now));
+        self.show_roads();
+        self.show_ways();
         let long = |since: Instant| now >= since + self.pace.wish;
         let trouble = if active.is_some() {
             let missing = self.missing.is_some_and(long);
@@ -1146,8 +1207,8 @@ impl Hub {
             settings: self.settings.clone(),
             trouble,
             transfers: vec![],
+            stream: self.streams.state(),
         };
-        self.show_roads();
         let differs = take_news(&mut self.announced, &status);
         *lock(&self.status) = status;
         if differs {
@@ -1199,6 +1260,10 @@ fn quality(conn: &Connection) -> (bool, Duration) {
     };
     let relayed = matches!(path.remote_addr(), TransportAddr::Relay(_));
     (relayed, path.rtt())
+}
+
+pub fn is_relayed(conn: &Connection) -> bool {
+    quality(conn).0
 }
 
 fn line_of(ground: &Ground, conn: &Connection) -> Line {

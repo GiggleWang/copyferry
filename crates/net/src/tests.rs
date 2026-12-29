@@ -1,10 +1,12 @@
 //! Two computers on this one, with a fake clipboard each. All sockets are
 //! bound to 127.0.0.1 and nothing outside is contacted.
 
+mod streams;
+
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +25,7 @@ use crate::code::Code;
 use crate::ground::{Ground, Surroundings};
 use crate::hub::Pace;
 use crate::identity::identity;
+use crate::stream::Ports;
 use crate::wire::{self, About, Hello, Lines, Message};
 use crate::{Net, Options};
 
@@ -108,6 +111,8 @@ struct Computer {
     name: &'static str,
     dir: TempDir,
     place: Place,
+    /// Where the ports for streams are.
+    ports: Ports,
     running: Option<Running>,
 }
 
@@ -125,6 +130,7 @@ fn quick() -> Pace {
         retries: &[50, 100, 200],
         wish: Duration::from_millis(300),
         look: Duration::from_secs(1),
+        stream: Duration::from_millis(200),
     }
 }
 
@@ -134,6 +140,7 @@ impl Computer {
             name,
             dir: tempfile::tempdir().unwrap(),
             place: Place::new(networks, of),
+            ports: streams::free_ports(),
             running: None,
         };
         computer.start();
@@ -160,6 +167,7 @@ impl Computer {
             public: false,
             pace: quick(),
             downloads: Some(self.downloads()),
+            ports: self.ports,
         };
         let net = Net::start(self.dir.path(), service.inlet(), options);
         service.attach(net.clone());
@@ -631,6 +639,7 @@ fn about(name: &str) -> About {
         text: true,
         images: true,
         files: true,
+        stream: false,
     }
 }
 
@@ -893,6 +902,7 @@ fn an_occupied_port_is_no_obstacle() {
     let mut a = Computer {
         name: "a",
         dir: tempfile::tempdir().unwrap(),
+        ports: streams::free_ports(),
         place,
         running: None,
     };
@@ -1493,6 +1503,7 @@ fn slow_road(
     back: Arc<Mutex<Option<SocketAddr>>>,
     speed: f64,
     queue: Duration,
+    cut: Arc<AtomicBool>,
 ) {
     let (tx, rx) = channel::<(Instant, Vec<u8>)>();
     std::thread::spawn(move || {
@@ -1513,60 +1524,69 @@ fn slow_road(
     std::thread::spawn(move || {
         while let Ok((at, packet)) = rx.recv() {
             std::thread::sleep(at.saturating_duration_since(Instant::now()));
-            if let Some(to) = *to.lock().unwrap() {
+            let to = *to.lock().unwrap();
+            if let Some(to) = to.filter(|_| !cut.load(Ordering::Relaxed)) {
                 let _ = out.send_to(&packet, to);
             }
         }
     });
 }
 
-#[test]
-fn a_slow_line_is_slow_but_does_not_break() {
+/// Two computers with a slow road between them on the first network, which
+/// falls silent when the switch is set, and nothing special on the others.
+fn over_a_road(
+    speed: f64,
+    queue: Duration,
+    others: &[usize],
+) -> (Computer, Computer, Arc<AtomicBool>) {
     // One side has only IPv6 and the other only IPv4, so there is no way
-    // around the slow road between them.
+    // around the road.
     let networks = Networks::default();
-    let mut a = Computer::new("a", &networks, &[]);
-    let mut b = Computer::new("b", &networks, &[]);
+    let mut a = Computer::new("a", &networks, others);
+    let mut b = Computer::new("b", &networks, others);
     let v6 = |port| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
     let v4 = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let (at_a, at_b) = (v6(free_port()), v4(free_port()));
     a.stop();
     b.stop();
-    a.place
-        .grounds
-        .lock()
-        .unwrap()
-        .push((1, Ground::Tunnel(at_a)));
-    b.place
-        .grounds
-        .lock()
-        .unwrap()
-        .push((1, Ground::Tunnel(at_b)));
+    for (c, at) in [(&a, at_a), (&b, at_b)] {
+        let mut grounds = c.place.grounds.lock().unwrap();
+        grounds.push((1, Ground::Tunnel(at)));
+    }
     let near_b = UdpSocket::bind(v4(0)).unwrap();
     let near_a = UdpSocket::bind(v6(0)).unwrap();
     let door = near_b.local_addr().unwrap();
     networks.lock().unwrap().insert(door.port(), 1);
     let a_is = Arc::new(Mutex::new(Some(at_a)));
     let b_is = Arc::new(Mutex::new(None));
-    let (speed, queue) = (1_000_000.0, Duration::from_secs(4));
+    let cut = Arc::new(AtomicBool::new(false));
     let copy = |s: &UdpSocket| s.try_clone().unwrap();
+    let (from, out) = (copy(&near_b), copy(&near_a));
     slow_road(
-        copy(&near_b),
-        copy(&near_a),
+        from,
+        out,
         a_is.clone(),
         b_is.clone(),
         speed,
         queue,
+        cut.clone(),
     );
-    slow_road(near_a, near_b, b_is, a_is, speed, queue);
+    slow_road(near_a, near_b, b_is, a_is, speed, queue, cut.clone());
     a.start();
     b.start();
     let mut code = Code::parse(&a.code()).unwrap();
     code.addresses = vec![door];
     let reply = b.pair(&code.to_text());
     assert!(reply == Reply::Done, "{}", explain(&reply));
+    // The other side tells only its own address, which does not lead there.
+    b.configure(|s| s.addresses = vec![door.to_string()]);
     until("connected", || a.connected() && b.connected());
+    (a, b, cut)
+}
 
+#[test]
+fn a_slow_line_is_slow_but_does_not_break() {
+    let (a, b, _) = over_a_road(1_000_000.0, Duration::from_secs(4), &[]);
     let content = noise(5_000_000);
     let start = Instant::now();
     a.send(&[&a.file("f", &content)]);

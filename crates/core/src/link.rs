@@ -63,6 +63,9 @@ pub struct LinkSettings {
     pub on: bool,
     pub text: bool,
     pub images: bool,
+    /// Whether Moonlight on the other computer may use the streaming host
+    /// here.
+    pub stream: bool,
 }
 
 impl LinkSettings {
@@ -85,6 +88,7 @@ impl Default for LinkSettings {
             on: true,
             text: true,
             images: true,
+            stream: false,
         }
     }
 }
@@ -220,6 +224,28 @@ pub struct LinkStatus {
     /// Files on their way, and those that ended a short while ago.
     #[serde(default)]
     pub transfers: Vec<Transfer>,
+    #[serde(default)]
+    pub stream: StreamState,
+}
+
+/// What Moonlight here can expect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamState {
+    /// The other computer allows nothing. Also where Sunshine runs.
+    #[default]
+    Off,
+    /// Moonlight can connect to 127.0.0.1.
+    Ready,
+    /// A picture is on its way, in either direction.
+    Running,
+    /// There is only a line through the public server, which is not for
+    /// streams.
+    Relayed,
+    /// Another program has this port.
+    Taken(u16),
+    /// Nothing listens on the other computer.
+    NoHost,
 }
 
 /// A file on its way to or from the other computer.

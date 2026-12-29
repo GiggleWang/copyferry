@@ -4,7 +4,8 @@
 //! or a tunnel, has an endpoint of its own (`ground`). A connection between two
 //! of them is a session (`session`). The hub (`hub`) opens and ends sessions
 //! and picks the one to use. Clipboard content travels in `clips`, files in
-//! `files`, with the list of them in `board` and the disk in `store`.
+//! `files`, with the list of them in `board` and the disk in `store`. What
+//! Moonlight and Sunshine say to each other travels in `stream`.
 
 mod board;
 mod choose;
@@ -17,7 +18,9 @@ mod identity;
 mod interfaces;
 mod names;
 mod session;
+mod steady;
 mod store;
+mod stream;
 mod wire;
 
 #[cfg(test)]
@@ -38,6 +41,7 @@ use clips::Desk;
 use files::Files;
 use ground::Surroundings;
 use hub::{Command, Hub};
+use stream::Ports;
 
 /// How long a request may take. Programs that ask give up after 30 seconds.
 const ANSWER: Duration = Duration::from_secs(25);
@@ -51,6 +55,8 @@ pub struct Options {
     pace: hub::Pace,
     /// Where files go. Usually where the system says.
     downloads: Option<PathBuf>,
+    /// Of Sunshine, or in its place.
+    ports: Ports,
 }
 
 impl Options {
@@ -61,6 +67,7 @@ impl Options {
             public: true,
             pace: hub::Pace::default(),
             downloads: None,
+            ports: Ports::default(),
         }
     }
 
@@ -73,6 +80,21 @@ impl Options {
             public: false,
             ..Self::new(name)
         }
+    }
+
+    /// Uses the real networks, but not the real downloads.
+    #[cfg(feature = "test-util")]
+    pub fn trial(name: String, downloads: PathBuf) -> Self {
+        Self {
+            downloads: Some(downloads),
+            ..Self::new(name)
+        }
+    }
+
+    /// Uses ports from this one on in place of the real ones for streams.
+    #[cfg(feature = "test-util")]
+    pub fn stream_from(&mut self, first: u16) {
+        self.ports = Ports::from(first);
     }
 }
 

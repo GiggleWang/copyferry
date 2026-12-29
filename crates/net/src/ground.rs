@@ -6,11 +6,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use copyferry_core::link::{PublicServer, is_tailscale};
-use iroh::endpoint::{Builder, Endpoint, PortmapperConfig, QuicTransportConfig, VarInt, presets};
+use iroh::endpoint::{
+    Builder, Endpoint, PortmapperConfig, QuicTransportConfig, QuicTransportConfigBuilder, VarInt,
+    presets,
+};
 use iroh::{RelayMode, RelayUrl, SecretKey, TransportAddr};
 
 use crate::interfaces::Local;
-use crate::{files, lock, wire};
+use crate::{files, lock, stream, wire};
 
 /// Of the network card.
 pub const CARD_PORT: u16 = 47651;
@@ -145,8 +148,8 @@ async fn bind(
 ) -> Result<Endpoint, String> {
     let mut builder = builder(reach)?
         .secret_key(key.clone())
-        .alpns(vec![wire::ALPN.to_vec(), files::ALPN.to_vec()])
-        .transport_config(transport())
+        .alpns(alpns())
+        .transport_config(transport().build())
         .clear_ip_transports();
     for a in addresses {
         builder = builder.bind_addr(*a).map_err(|e| e.to_string())?;
@@ -172,7 +175,13 @@ fn builder(reach: &Reach) -> Result<Builder, String> {
     })
 }
 
-fn transport() -> QuicTransportConfig {
+pub fn alpns() -> Vec<Vec<u8>> {
+    [wire::ALPN, files::ALPN, stream::ALPN]
+        .map(<[u8]>::to_vec)
+        .into()
+}
+
+pub fn transport() -> QuicTransportConfigBuilder {
     QuicTransportConfig::builder()
         // Limits what a partner that misbehaves can make us keep.
         .receive_window(VarInt::from_u32(4 << 20))
@@ -182,7 +191,6 @@ fn transport() -> QuicTransportConfig {
         // One is in use, but the end of the last one takes a moment to arrive,
         // which many small files would have to wait for.
         .max_concurrent_bidi_streams(VarInt::from_u32(4))
-        .build()
 }
 
 /// Where others can reach this endpoint: its addresses and its public server.
