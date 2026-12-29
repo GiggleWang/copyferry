@@ -194,7 +194,7 @@ copyferry daemon                   前台运行后台服务
 
 Mac 版使用本地临时签名，未经 Apple 公证。
 
-编译 Linux 窗口需要安装 `libgtk-4-dev` 和 `libadwaita-1-dev`，只需在编译的机器上安装一次。
+编译 Linux 窗口需要 `libgtk-4-dev` 和 `libadwaita-1-dev`。没有安装时，安装脚本把它们解压到缓存目录，不需要 sudo。
 
 ## 11. 占用目标
 
