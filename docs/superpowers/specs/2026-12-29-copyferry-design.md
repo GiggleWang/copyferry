@@ -70,7 +70,7 @@ packaging/      打包、安装脚本、systemd 用户服务
 | 发现变化 | 系统没有通知，每 0.5 秒查看一次变化计数 | XFixes 通知，不轮询 |
 | 读写 | NSPasteboard | 通过 Xwayland 直接使用 X11 协议，不调用 xclip |
 
-已在目标机器上确认：Xwayland 可用，XFixes 版本为 6.0，xclip 可以读到 Wayland 应用复制的内容。**尚未确认**在 Wayland 应用中复制时总能收到 XFixes 通知，这是第一阶段最先验证的事。如果收不到，改为每 0.8 秒查询一次剪贴板的所有者和时间戳，不反复读取内容。
+已在目标机器上确认：Xwayland 可用，XFixes 版本为 6.0，xclip 可以读到 Wayland 应用复制的内容。2026-12-29 实测：在 Wayland 应用中连续复制 16 次文字，用 X11 应用 Snipaste 复制 1 张图片，每次都收到了 XFixes 通知，内容类型齐全，历史记录逐次对应。因此采用通知方式，不需要轮询。
 
 内容规则：
 
