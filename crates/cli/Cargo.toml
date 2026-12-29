@@ -17,6 +17,7 @@ jiff.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 signal-hook = "0.3"
+unicode-segmentation.workspace = true
 unicode-width = "0.2"
 
 [dev-dependencies]

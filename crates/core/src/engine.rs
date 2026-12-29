@@ -8,10 +8,15 @@ use crate::Result;
 use crate::clipboard::{ClipEvent, Clipboard};
 use crate::config::Config;
 use crate::content::{Content, Skip};
-use crate::history::History;
+use crate::history::{History, Limits};
 use crate::protocol::{Reply, Request, Status};
 
 const HOUR: i64 = 60 * 60 * 1000;
+/// A larger step between two looks at the clock is a jump, or a long sleep.
+const JUMP: i64 = 24 * HOUR;
+/// How long the clock must be steady before entries expire by age. Time
+/// servers have corrected a wrong clock by then.
+const STEADY: i64 = 10 * 60 * 1000;
 /// How long the clipboard may take to report back what we wrote ourselves.
 const OWN_WRITE_WINDOW: i64 = 2000;
 
@@ -27,6 +32,9 @@ pub struct Engine {
     notice: Option<String>,
     own_write: Option<([u8; 32], i64)>,
     last_prune: i64,
+    last_seen: i64,
+    /// From this time on, the clock is trusted.
+    steady_from: i64,
 }
 
 impl Engine {
@@ -38,7 +46,7 @@ impl Engine {
     ) -> Result<Self> {
         let config = Config::load(dir)?;
         let mut history = History::open(dir)?;
-        history.prune(&config.limits(), now)?;
+        history.prune(&without_age(config.limits()), now)?;
         Ok(Self {
             dir: dir.to_owned(),
             device,
@@ -48,17 +56,25 @@ impl Engine {
             trouble: Some("正在连接".into()),
             notice: None,
             own_write: None,
-            last_prune: now,
+            last_prune: i64::MIN,
+            last_seen: now,
+            steady_from: now + STEADY,
         })
     }
 
     pub fn on_event(&mut self, e: ClipEvent, now: i64) {
+        self.look_at_clock(now);
         match e {
             ClipEvent::Available => self.trouble = None,
             ClipEvent::Unavailable(why) => self.trouble = Some(why),
             ClipEvent::Skipped(why) => {
-                if why == Skip::TooLarge && !self.config.paused(now) {
-                    self.notice = Some("内容过大，未记录".into());
+                let notice = match why {
+                    Skip::TooLarge => "内容过大，未记录",
+                    Skip::TimedOut => "来源应用没有及时给出内容，未记录",
+                    _ => return,
+                };
+                if !self.config.paused(now) {
+                    self.notice = Some(notice.into());
                 }
             }
             ClipEvent::Copied { content, app } => {
@@ -83,20 +99,38 @@ impl Engine {
 
     /// Call this regularly. It removes expired entries once an hour.
     pub fn tick(&mut self, now: i64) {
-        // The clock may have been moved back.
-        if (0..HOUR).contains(&(now - self.last_prune)) {
+        self.look_at_clock(now);
+        let recent = (0..HOUR).contains(&now.saturating_sub(self.last_prune));
+        if recent || now < self.steady_from {
             return;
         }
         self.last_prune = now;
-        if let Err(e) = self.history.prune(&self.config.limits(), now) {
+        if let Err(e) = self.history.prune(&self.limits(now), now) {
             self.notice = Some(format!("未能清理历史：{e}"));
         }
     }
 
     fn record(&mut self, content: &Content, now: i64) -> Result<()> {
         self.history.record(content, &self.device, now)?;
-        self.history.prune(&self.config.limits(), now)?;
+        self.history.prune(&self.limits(now), now)?;
         Ok(())
+    }
+
+    fn look_at_clock(&mut self, now: i64) {
+        // Small steps back are ordinary corrections.
+        if !(-HOUR..=JUMP).contains(&(now - self.last_seen)) {
+            self.steady_from = now + STEADY;
+        }
+        self.last_seen = now;
+    }
+
+    fn limits(&self, now: i64) -> Limits {
+        let limits = self.config.limits();
+        if now < self.steady_from {
+            without_age(limits)
+        } else {
+            limits
+        }
     }
 
     fn is_ignored(&self, app: &str) -> bool {
@@ -162,7 +196,10 @@ impl Engine {
         let rebuilt = self
             .history
             .recovered()
-            .map(|p| format!("历史记录已损坏并重建，原文件保留在 {}", p.display()));
+            .map(|p| format!(
+                "历史记录曾损坏并重建，原文件保留在 {}，执行 copyferry clear --all 会连同全部历史一起删除",
+                p.display()
+            ));
         let notices: Vec<String> = rebuilt.into_iter().chain(self.notice.clone()).collect();
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -172,6 +209,14 @@ impl Engine {
             stats: self.history.stats()?,
             notice: (!notices.is_empty()).then(|| notices.join("；")),
         })
+    }
+}
+
+/// A wrong clock must not erase the history. The other limits do not need it.
+fn without_age(limits: Limits) -> Limits {
+    Limits {
+        max_age_ms: i64::MAX,
+        ..limits
     }
 }
 
@@ -367,10 +412,13 @@ mod tests {
         assert!(status(&mut e, 2).notice.is_some());
         e.on_event(copied("a", None), 3);
         assert_eq!(status(&mut e, 3).notice, None);
+        e.on_event(ClipEvent::Skipped(Skip::TimedOut), 4);
+        let notice = status(&mut e, 4).notice.unwrap();
+        assert!(notice.contains("没有及时"), "{notice}");
     }
 
     #[test]
-    fn a_rebuilt_history_is_announced_until_restart() {
+    fn a_rebuilt_history_is_announced_until_cleared() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("history.db"), b"junk that is not SQLite").unwrap();
         let (mut e, _) = start(d.path());
@@ -383,7 +431,10 @@ mod tests {
         );
         drop(e);
         let (mut e, _) = start(d.path());
-        assert_eq!(status(&mut e, 2).notice, None);
+        let notice = status(&mut e, 2).notice.unwrap();
+        assert!(notice.contains("clear --all"), "{notice}");
+        e.handle(Request::Clear { all: true }, 3);
+        assert_eq!(status(&mut e, 3).notice, None);
     }
 
     #[test]
@@ -399,7 +450,12 @@ mod tests {
             e.on_event(copied(s, None), i as i64);
         }
         assert_eq!(previews(&mut e), ["c", "b"]);
-        let expired = 24 * 60 * MIN + 10;
+        let mut now = 0;
+        while now < 24 * 60 * MIN + 10 {
+            now += 10 * MIN;
+            e.tick(now);
+        }
+        let expired = now + 60 * MIN;
         e.tick(expired);
         assert!(previews(&mut e).is_empty());
         e.on_event(copied("d", None), 0);
@@ -407,5 +463,34 @@ mod tests {
         assert_eq!(previews(&mut e), ["d"], "not due yet");
         e.tick(expired + 60 * MIN);
         assert!(previews(&mut e).is_empty());
+    }
+
+    const DAY: i64 = 24 * 60 * MIN;
+
+    #[test]
+    fn a_wrong_clock_does_not_erase_the_history() {
+        let (d, mut e, _) = engine();
+        e.on_event(copied("a", None), 1);
+        e.on_event(copied("b", None), 30 * DAY); // the clock jumps
+        e.tick(30 * DAY + 5 * MIN);
+        e.on_event(copied("c", None), 20 * MIN); // and is corrected
+        e.tick(90 * MIN);
+        assert_eq!(previews(&mut e).len(), 3);
+        drop(e);
+        // The clock is wrong when the computer starts.
+        let clip = Box::new(FakeClipboard::default());
+        let mut e = Engine::new(d.path(), "mac".into(), clip, 60 * DAY).unwrap();
+        e.on_event(copied("d", None), 60 * DAY + MIN);
+        assert_eq!(previews(&mut e).len(), 4);
+    }
+
+    #[test]
+    fn old_entries_expire_soon_after_a_long_absence() {
+        let (_d, mut e, _) = engine();
+        e.on_event(copied("a", None), 1);
+        e.tick(8 * DAY);
+        assert_eq!(previews(&mut e).len(), 1);
+        e.tick(8 * DAY + 11 * MIN);
+        assert_eq!(previews(&mut e).len(), 0);
     }
 }

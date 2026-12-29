@@ -4,7 +4,8 @@ use copyferry_core::content::Kind;
 use copyferry_core::history::Entry;
 use copyferry_core::protocol::Status;
 use jiff::{Timestamp, tz::TimeZone};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// One line per entry, cut to `width` columns when given.
 pub fn table(entries: &[Entry], width: Option<usize>, tz: &TimeZone) -> String {
@@ -112,12 +113,12 @@ fn cut(line: &str, width: usize) -> String {
     }
     let mut out = String::new();
     let mut used = 1; // the ellipsis
-    for c in line.chars() {
-        used += c.width().unwrap_or(0);
+    for g in line.graphemes(true) {
+        used += g.width();
         if used > width {
             break;
         }
-        out.push(c);
+        out.push_str(g);
     }
     out.push('…');
     out
@@ -221,5 +222,12 @@ mod tests {
         }
         s.paused_until = Some(i64::MAX);
         assert!(status(&s, &TimeZone::UTC).contains("copyferry resume"));
+    }
+
+    #[test]
+    fn a_cut_keeps_emoji_whole() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let out = cut(&family.repeat(10), 8);
+        assert_eq!(out, family.repeat(3) + "…");
     }
 }

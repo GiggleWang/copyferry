@@ -1,15 +1,15 @@
 //! Clipboard history on disk: a SQLite index plus one file per image.
 
 use std::collections::HashSet;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use image::ImageFormat;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::content::{Content, Image, Kind};
+use crate::content::{self, Content, Image, Kind};
 use crate::fsutil::{private_dir, private_file, write_private};
 use crate::{Error, Result};
 
@@ -58,7 +58,6 @@ impl Default for Limits {
 pub struct History {
     db: Connection,
     images: PathBuf,
-    recovered: Option<PathBuf>,
 }
 
 const SCHEMA_VERSION: i64 = 1;
@@ -81,7 +80,6 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;";
 
 const PREVIEW_CHARS: usize = 200;
-const THUMB_SIDE: u32 = 256;
 
 impl History {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -89,21 +87,16 @@ impl History {
         private_file(&path, false)?;
         let images = dir.join("images");
         private_dir(&images)?;
-        let mut recovered = None;
         let db = match open_db(&path) {
             Err(Error::Db(e)) if is_damage(&e) => {
-                recovered = Some(set_aside(dir)?);
+                set_aside(dir)?;
                 private_file(&path, false)?;
                 private_dir(&images)?;
                 open_db(&path)?
             }
             other => other?,
         };
-        let history = Self {
-            db,
-            images,
-            recovered,
-        };
+        let history = Self { db, images };
         history.remove_orphans()?;
         Ok(history)
     }
@@ -115,17 +108,27 @@ impl History {
             Content::Text(t) => (Some(t.as_str()), t.len(), None),
             Content::Image(i) => {
                 // Files first: a row must never point at a missing image.
-                self.store_image(&digest, &i.png)?;
+                self.store_image(&digest, i)?;
                 (None, i.png.len(), Some((i.width, i.height)))
             }
         };
-        let id = self.db.query_row(
+        // Not an upsert: that would use up a number for every repeated copy.
+        let known = self
+            .db
+            .query_row(
+                "UPDATE entries SET copied_at = ?2, source = ?3, uses = uses + 1
+                 WHERE digest = ?1 RETURNING id",
+                params![digest, now, source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = known {
+            return Ok(id);
+        }
+        self.db.execute(
             "INSERT INTO entries
                 (digest, kind, text, folded, bytes, width, height, copied_at, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (digest) DO UPDATE SET
-                copied_at = excluded.copied_at, source = excluded.source, uses = uses + 1
-             RETURNING id",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 digest,
                 kind_name(c.kind()),
@@ -137,9 +140,8 @@ impl History {
                 now,
                 source,
             ],
-            |r| r.get(0),
         )?;
-        Ok(id)
+        Ok(self.db.last_insert_rowid())
     }
 
     /// Counts a reuse and moves the entry to the front.
@@ -164,7 +166,7 @@ impl History {
     fn select(&self, filter: &str, arg: Option<String>, limit: usize) -> Result<Vec<Entry>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut q = self.db.prepare_cached(&format!(
-            "SELECT id, kind, substr(text, 1, 2000), bytes, width, height,
+            "SELECT id, kind, substr(ltrim(text, char(9, 10, 11, 12, 13, 32, 160, 12288)), 1, 2000), bytes, width, height,
                     copied_at, source, uses, pinned
              FROM entries WHERE {filter}
              ORDER BY pinned DESC, copied_at DESC, id DESC LIMIT ?2"
@@ -207,6 +209,7 @@ impl History {
             None => None,
             Some((Some(text), ..)) => Some(Content::Text(text)),
             Some((None, digest, width, height)) => Some(Content::Image(Image {
+                thumb: Vec::new(),
                 png: std::fs::read(self.image_paths(&digest).0)?,
                 width: width.unwrap_or_default(),
                 height: height.unwrap_or_default(),
@@ -226,9 +229,20 @@ impl History {
         Ok(self.remove("id = ?1", [id])? > 0)
     }
 
-    /// Removes everything, or everything that is not pinned.
+    /// Removes everything that is not pinned, or really everything: also what
+    /// was kept from a damaged history.
     pub fn clear(&mut self, include_pinned: bool) -> Result<usize> {
-        self.remove("?1 OR pinned = 0", [include_pinned])
+        let removed = self.remove("?1 OR pinned = 0", [include_pinned])?;
+        if include_pinned {
+            for path in self.damaged_files()? {
+                if path.symlink_metadata()?.is_dir() {
+                    std::fs::remove_dir_all(path)?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Deletes rows first and files second, so a crash leaves only orphans.
@@ -274,9 +288,25 @@ impl History {
         Ok(expired + surplus + images)
     }
 
-    /// Where a damaged database was moved to when this one was opened.
-    pub fn recovered(&self) -> Option<&Path> {
-        self.recovered.as_deref()
+    /// The latest damaged database that was replaced and is still kept.
+    pub fn recovered(&self) -> Option<PathBuf> {
+        let kept = self.damaged_files().ok()?;
+        kept.into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "db"))
+            .max()
+    }
+
+    fn damaged_files(&self) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for file in std::fs::read_dir(self.images.parent().unwrap_or(&self.images))? {
+            let file = file?;
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("history.damaged-") || name.starts_with("images.damaged-") {
+                found.push(file.path());
+            }
+        }
+        Ok(found)
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -306,24 +336,21 @@ impl History {
         )
     }
 
-    fn store_image(&self, digest: &[u8; 32], png: &[u8]) -> Result<()> {
+    fn store_image(&self, digest: &[u8; 32], i: &Image) -> Result<()> {
         let (full, thumb) = self.image_paths(digest);
         if full.exists() && thumb.exists() {
             return Ok(());
         }
-        let decoded = image::load_from_memory_with_format(png, ImageFormat::Png)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-        let small = if decoded.width().max(decoded.height()) > THUMB_SIDE {
-            decoded.thumbnail(THUMB_SIDE, THUMB_SIDE)
+        if i.thumb.is_empty() {
+            let thumb_png = image::load_from_memory_with_format(&i.png, ImageFormat::Png)
+                .ok()
+                .and_then(content::thumbnail)
+                .ok_or(std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            write_private(&thumb, &thumb_png)?;
         } else {
-            decoded
-        };
-        let mut out = Cursor::new(Vec::new());
-        small
-            .write_to(&mut out, ImageFormat::Png)
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-        write_private(&thumb, out.get_ref())?;
-        write_private(&full, png)
+            write_private(&thumb, &i.thumb)?;
+        }
+        write_private(&full, &i.png)
     }
 
     /// Removes image files that lost their row, for example in a crash.
@@ -355,13 +382,19 @@ fn open_db(path: &Path) -> Result<Connection> {
     // Overwrite deleted rows, so cleared text does not linger in the file.
     db.pragma_update(None, "secure_delete", true)?;
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-        0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
+        0 => {
+            let tables: i64 =
+                db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+            if tables > 0 {
+                return Err(damage("the version is missing"));
+            }
+            db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?;
+        }
         SCHEMA_VERSION => {
             // Damage in later pages would otherwise fail every write from now on.
             let state: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
             if state != "ok" {
-                let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
-                return Err(rusqlite::Error::SqliteFailure(code, Some(state)).into());
+                return Err(damage(&state));
             }
         }
         _ => {
@@ -373,18 +406,22 @@ fn open_db(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+fn damage(why: &str) -> Error {
+    let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+    rusqlite::Error::SqliteFailure(code, Some(why.to_owned())).into()
+}
+
 fn is_damage(e: &rusqlite::Error) -> bool {
     use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
     matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase))
 }
 
-/// Renames a damaged database and its images. Returns the new database path.
-fn set_aside(dir: &Path) -> Result<PathBuf> {
+/// Renames a damaged database and its images.
+fn set_aside(dir: &Path) -> Result<()> {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let kept = dir.join(format!("history.damaged-{ms}.db"));
     for suffix in ["-journal", "-wal", "-shm"] {
         let from = dir.join(format!("history.db{suffix}"));
         if from.exists() {
@@ -392,8 +429,11 @@ fn set_aside(dir: &Path) -> Result<PathBuf> {
         }
     }
     std::fs::rename(dir.join("images"), dir.join(format!("images.damaged-{ms}")))?;
-    std::fs::rename(dir.join("history.db"), &kept)?;
-    Ok(kept)
+    std::fs::rename(
+        dir.join("history.db"),
+        dir.join(format!("history.damaged-{ms}.db")),
+    )?;
+    Ok(())
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -419,13 +459,19 @@ fn preview(text: &str) -> String {
         }
         out.push_str(word);
     }
-    out.chars().take(PREVIEW_CHARS).collect()
+    let mut chars = 0;
+    out.graphemes(true)
+        .take_while(|g| {
+            chars += g.chars().count();
+            chars <= PREVIEW_CHARS
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content::{self, tests::encode};
+    use crate::content::tests::encode;
     use std::os::unix::fs::PermissionsExt;
 
     fn open() -> (tempfile::TempDir, History) {
@@ -655,9 +701,19 @@ mod tests {
         assert_eq!(std::fs::read(h.recovered().unwrap()).unwrap(), junk);
         h.record(&t("works"), "mac", 1).unwrap();
         drop(h);
-        let h = History::open(d.path()).unwrap();
-        assert!(h.recovered().is_none());
+        let mut h = History::open(d.path()).unwrap();
         assert_eq!(h.list(9).unwrap().len(), 1);
+        // Still there, so still mentioned, until everything is cleared.
+        assert!(h.recovered().is_some());
+        h.clear(false).unwrap();
+        assert!(h.recovered().is_some());
+        h.clear(true).unwrap();
+        assert!(h.recovered().is_none());
+        let left = files(d.path());
+        assert!(
+            !left.iter().any(|p| p.to_string_lossy().contains("damaged")),
+            "{left:?}"
+        );
     }
 
     #[test]
@@ -703,5 +759,54 @@ mod tests {
                 .iter()
                 .all(|p| !p.to_string_lossy().contains("damaged"))
         );
+    }
+
+    #[test]
+    fn a_database_that_lost_its_version_is_replaced() {
+        let (d, mut h) = open();
+        h.record(&t("a"), "mac", 1).unwrap();
+        h.db.pragma_update(None, "user_version", 0).unwrap();
+        drop(h);
+        let h = History::open(d.path()).unwrap();
+        assert!(h.recovered().is_some());
+    }
+
+    #[test]
+    fn repeated_copies_do_not_use_up_numbers() {
+        let (_d, mut h) = open();
+        let a = h.record(&t("a"), "mac", 1).unwrap();
+        for now in 2..9 {
+            assert_eq!(h.record(&t("a"), "mac", now).unwrap(), a);
+        }
+        assert_eq!(h.record(&t("b"), "mac", 9).unwrap(), a + 1);
+    }
+
+    #[test]
+    fn preview_skips_leading_blanks_and_keeps_emoji_whole() {
+        let (_d, mut h) = open();
+        h.record(&t(&("\u{3000} \t\r\n".repeat(1000) + "hi")), "mac", 1)
+            .unwrap();
+        assert_eq!(h.list(1).unwrap()[0].preview, "hi");
+        // Five characters each, so a cut at 200 falls inside one of them.
+        let family = "👨\u{200d}👩\u{200d}👧";
+        h.record(&t(&("ab".to_owned() + &family.repeat(100))), "mac", 2)
+            .unwrap();
+        let p = h.list(1).unwrap()[0].preview.clone();
+        assert_eq!(p, "ab".to_owned() + &family.repeat(39));
+    }
+
+    #[test]
+    fn the_given_thumbnail_is_stored() {
+        let (d, mut h) = open();
+        let Content::Image(mut i) = image_content(3, 3) else {
+            panic!()
+        };
+        i.thumb = b"already made".to_vec();
+        h.record(&Content::Image(i), "mac", 1).unwrap();
+        let stored = files(d.path().join("images"))
+            .into_iter()
+            .find(|p| p.to_string_lossy().ends_with(".thumb.png"))
+            .unwrap();
+        assert_eq!(std::fs::read(stored).unwrap(), b"already made");
     }
 }

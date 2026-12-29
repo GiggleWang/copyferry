@@ -245,7 +245,10 @@ fn clear(all: bool, yes: bool) -> Result<()> {
     if !yes {
         let stats = status()?.stats;
         let (what, count) = if all {
-            ("全部历史，包括置顶的内容", stats.entries)
+            (
+                "全部历史，包括置顶的内容和损坏后保留的旧文件",
+                stats.entries,
+            )
         } else {
             ("未置顶的历史", stats.entries - stats.pinned)
         };

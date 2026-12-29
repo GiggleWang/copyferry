@@ -20,6 +20,8 @@ const FILE: &str = "Library/LaunchAgents/io.github.gigglewang.copyferry.plist";
 const TOOL: &[&str] = &["launchctl"];
 #[cfg(target_os = "macos")]
 const LABEL: &str = "io.github.gigglewang.copyferry";
+#[cfg(target_os = "macos")]
+const LOG: &str = "copyferry.log";
 
 /// Starts the service now and at every login.
 pub fn on() -> Result<()> {
@@ -36,6 +38,8 @@ pub fn on() -> Result<()> {
     let content = unit(&exe);
     #[cfg(target_os = "macos")]
     let content = agent(&exe, &dir);
+    #[cfg(target_os = "macos")]
+    prepare_log(&dir)?;
     turn_on(&file, &content, &tool, &|| {
         ipc::call(&dir, &Request::Status).is_ok()
     })
@@ -87,6 +91,18 @@ fn check_location(exe: &Path, temp: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// launchd would create the log readable for everyone.
+#[cfg(target_os = "macos")]
+fn prepare_log(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join(LOG))?;
+    Ok(log.set_permissions(std::fs::Permissions::from_mode(0o600))?)
 }
 
 type Tool<'a> = &'a dyn Fn(&[&str]) -> Result<()>;
@@ -244,7 +260,7 @@ fn agent(exe: &Path, dir: &Path) -> String {
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     };
-    let (exe, log) = (xml(exe), xml(&dir.join("copyferry.log")));
+    let (exe, log) = (xml(exe), xml(&dir.join(LOG)));
     // Umask 63 is octal 077.
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -439,6 +455,23 @@ mod tests {
         let file = d.path().join("x");
         assert!(turn_on(&file, "content", &recorder(&calls, false), &|| false).is_err());
         assert!(!is_on(&file));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_log_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("copyferry.log");
+        let mode = || std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        prepare_log(d.path()).unwrap();
+        assert_eq!(mode(), 0o600);
+        // launchd made it readable for everyone in an earlier version.
+        std::fs::write(&log, "keep").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        prepare_log(d.path()).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(std::fs::read(&log).unwrap(), b"keep");
     }
 
     #[test]

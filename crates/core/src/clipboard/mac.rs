@@ -96,10 +96,11 @@ fn watch(
     loop {
         let event = autoreleasepool(|_| {
             let pb = board(name);
-            let count = pb.changeCount();
-            let changed = {
+            let (count, changed) = {
+                // Read under the lock, or a write in between looks like a copy.
                 let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                std::mem::replace(&mut *seen, count) != count
+                let count = pb.changeCount();
+                (count, std::mem::replace(&mut *seen, count) != count)
             };
             if changed || denied != Some(false) {
                 let now = is_denied(&pb);

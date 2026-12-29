@@ -36,7 +36,7 @@ copyferry autostart status
 | `copyferry show 编号` | 输出完整内容。图片需要重定向：`copyferry show 12 > 图片.png` |
 | `copyferry pin 编号`、`unpin 编号` | 置顶或取消置顶 |
 | `copyferry delete 编号` | 删除一条 |
-| `copyferry clear [--all] [--yes]` | 清空历史。加 `--all` 时连置顶的也清空 |
+| `copyferry clear [--all] [--yes]` | 清空历史。加 `--all` 时连置顶的和损坏后保留的旧文件也清空 |
 | `copyferry pause [15m\|1h]`、`resume` | 暂停或恢复记录。不写时长则一直暂停 |
 | `copyferry status` | 查看运行状态 |
 
@@ -72,7 +72,9 @@ ignored_apps = [
 ]
 ```
 
-置顶的内容不会过期，也不计入上限。
+置顶的内容不会过期，也不计入上限。过期清理在服务启动或系统时间大幅变动 10 分钟后才开始，避免时间不准时误删。
+
+数据库损坏时会自动新建，原来的数据保留在同一目录的 `history.damaged-*` 和 `images.damaged-*` 中，`copyferry status` 会提示。确认不再需要后，用 `copyferry clear --all` 连同全部历史一起删除。
 
 删除全部数据：先执行 `copyferry autostart off`，再删除上面的目录。
 

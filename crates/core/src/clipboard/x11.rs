@@ -28,8 +28,10 @@ use super::{ClipEvent, Clipboard};
 use crate::content::{self, Content, Format, Skip};
 use crate::{Error, Result};
 
+/// How long a program may be silent while we read a copy from it.
+const READ_STALL: Duration = Duration::from_secs(5);
 /// Limit for reading one copy, from the first question to the last byte.
-const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a program may pause while fetching our content in pieces.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -204,8 +206,17 @@ struct Reading {
     property: Atom,
     target: Atom,
     time: Timestamp,
+    /// For the whole copy.
     deadline: Instant,
+    /// For the next sign of life.
+    stalled: Instant,
     step: Step,
+}
+
+impl Reading {
+    fn due(&self) -> Instant {
+        self.deadline.min(self.stalled)
+    }
 }
 
 enum Step {
@@ -344,7 +355,7 @@ impl Session {
                 .sending
                 .iter()
                 .map(|s| s.deadline)
-                .chain(self.reading.as_ref().map(|r| r.deadline))
+                .chain(self.reading.as_ref().map(Reading::due))
                 .min();
             wait(Some(self.conn.stream()), woken, deadline)?;
         }
@@ -410,6 +421,7 @@ impl Session {
             target,
             time,
             deadline,
+            stalled: Instant::now() + READ_STALL,
             step,
         });
         Ok(())
@@ -450,6 +462,7 @@ impl Session {
             // Deleting the property tells the owner to start.
             self.take_property(r.property)?;
             r.step = Step::Chunks(format, Vec::new());
+            r.stalled = Instant::now() + READ_STALL;
             self.reading = Some(r);
             return Ok(());
         }
@@ -475,6 +488,7 @@ impl Session {
             return self.skip(Skip::TooLarge, &r);
         }
         data.extend(bytes);
+        r.stalled = Instant::now() + READ_STALL;
         self.reading = Some(r);
         Ok(())
     }
@@ -508,8 +522,8 @@ impl Session {
     fn expire(&mut self) -> X<()> {
         let now = Instant::now();
         self.sending.retain(|s| s.deadline > now);
-        if let Some(r) = self.reading.take_if(|r| r.deadline <= now) {
-            self.skip(Skip::Invalid, &r)?;
+        if let Some(r) = self.reading.take_if(|r| r.due() <= now) {
+            self.skip(Skip::TimedOut, &r)?;
         }
         Ok(())
     }
@@ -692,76 +706,122 @@ mod tests {
         content::text(s.into()).unwrap()
     }
 
-    /// Another program owning the selection. Without `offer` it never answers.
+    /// How another program behaves when we ask for its content.
+    #[derive(Clone, Copy)]
+    enum Behaviour {
+        Silent,
+        Offers(&'static [&'static str]),
+        /// Sends text in pieces of 1000 bytes with a pause before each. Leaves
+        /// after `sent` pieces without marking the end when `leaves` is set.
+        Pieces {
+            sent: usize,
+            pause: Duration,
+            leaves: bool,
+        },
+    }
+
     struct RawOwner {
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl RawOwner {
-        fn new(selection: &str, offer: Option<&'static [&'static str]>) -> Self {
+        fn new(selection: &str, behaviour: Behaviour) -> Self {
             let selection = selection.to_owned();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
-            let thread = std::thread::spawn(move || {
-                let (conn, screen) = x11rb::connect(None).unwrap();
-                let atom = |name: &str| {
-                    let cookie = conn.intern_atom(false, name.as_bytes()).unwrap();
-                    cookie.reply().unwrap().atom
-                };
-                let window = conn.generate_id().unwrap();
-                let root = conn.setup().roots[screen].root;
-                let aux = CreateWindowAux::new();
-                conn.create_window(
-                    0,
-                    window,
-                    root,
-                    0,
-                    0,
-                    1,
-                    1,
-                    0,
-                    WindowClass::INPUT_ONLY,
-                    0,
-                    &aux,
-                )
-                .unwrap();
-                conn.set_selection_owner(window, atom(&selection), x11rb::CURRENT_TIME)
-                    .unwrap();
-                conn.flush().unwrap();
-                while !stopped.load(Ordering::Relaxed) {
-                    let event = conn.poll_for_event().unwrap();
-                    let (Some(Event::SelectionRequest(e)), Some(names)) = (event, offer) else {
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
-                    };
-                    let atoms: Vec<u32> = names.iter().map(|n| atom(n)).collect();
-                    conn.change_property32(
-                        PropMode::REPLACE,
-                        e.requestor,
-                        e.property,
-                        AtomEnum::ATOM,
-                        &atoms,
-                    )
-                    .unwrap();
-                    let reply = SelectionNotifyEvent {
-                        response_type: SELECTION_NOTIFY_EVENT,
-                        sequence: 0,
-                        time: e.time,
-                        requestor: e.requestor,
-                        selection: e.selection,
-                        target: e.target,
-                        property: e.property,
-                    };
-                    conn.send_event(false, e.requestor, EventMask::NO_EVENT, reply)
-                        .unwrap();
-                    conn.flush().unwrap();
-                }
-            });
+            let thread = std::thread::spawn(move || own(&selection, behaviour, &stopped));
             Self {
                 stop,
                 thread: Some(thread),
             }
+        }
+    }
+
+    fn own(selection: &str, behaviour: Behaviour, stopped: &AtomicBool) {
+        let (conn, screen) = x11rb::connect(None).unwrap();
+        let atom = |name: &str| {
+            let cookie = conn.intern_atom(false, name.as_bytes()).unwrap();
+            cookie.reply().unwrap().atom
+        };
+        let window = conn.generate_id().unwrap();
+        let root = conn.setup().roots[screen].root;
+        let aux = CreateWindowAux::new();
+        let class = WindowClass::INPUT_ONLY;
+        conn.create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &aux)
+            .unwrap();
+        conn.set_selection_owner(window, atom(selection), x11rb::CURRENT_TIME)
+            .unwrap();
+        conn.flush().unwrap();
+        let mut done = 0;
+        while !stopped.load(Ordering::Relaxed) {
+            let Some(event) = conn.poll_for_event().unwrap() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            match (event, behaviour) {
+                (Event::SelectionRequest(e), Behaviour::Offers(_) | Behaviour::Pieces { .. }) => {
+                    let names = match behaviour {
+                        Behaviour::Offers(names) => names,
+                        _ => &["UTF8_STRING"][..],
+                    };
+                    let (to, property) = (e.requestor, e.property);
+                    if e.target == atom("TARGETS") {
+                        let list: Vec<u32> = names.iter().map(|n| atom(n)).collect();
+                        conn.change_property32(
+                            PropMode::REPLACE,
+                            to,
+                            property,
+                            AtomEnum::ATOM,
+                            &list,
+                        )
+                        .unwrap();
+                    } else {
+                        let watch =
+                            ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+                        conn.change_window_attributes(to, &watch).unwrap();
+                        let incr = atom("INCR");
+                        conn.change_property32(PropMode::REPLACE, to, property, incr, &[1])
+                            .unwrap();
+                    }
+                    let reply = SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: e.time,
+                        requestor: to,
+                        selection: e.selection,
+                        target: e.target,
+                        property,
+                    };
+                    conn.send_event(false, to, EventMask::NO_EVENT, reply)
+                        .unwrap();
+                }
+                (
+                    Event::PropertyNotify(e),
+                    Behaviour::Pieces {
+                        sent,
+                        pause,
+                        leaves,
+                    },
+                ) if e.state == Property::DELETE => {
+                    if done == sent && leaves {
+                        return;
+                    }
+                    std::thread::sleep(pause);
+                    let piece = vec![b'x'; if done < sent { 1000 } else { 0 }];
+                    done += 1;
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        e.window,
+                        e.atom,
+                        atom("UTF8_STRING"),
+                        &piece,
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            conn.flush().unwrap();
         }
     }
 
@@ -824,7 +884,7 @@ mod tests {
             ),
             (&["application/x-unknown"], Skip::Empty),
         ] {
-            let _owner = RawOwner::new(&s, Some(offer));
+            let _owner = RawOwner::new(&s, Behaviour::Offers(offer));
             assert_eq!(reader.next(3000), Some(ClipEvent::Skipped(why)));
         }
     }
@@ -834,14 +894,14 @@ mod tests {
         let Some(env) = display() else { return };
         let s = selection();
         let (writer, reader) = (Side::new(&env, &s), Side::new(&env, &s));
-        let _owner = RawOwner::new(&s, None);
+        let _owner = RawOwner::new(&s, Behaviour::Silent);
         std::thread::sleep(Duration::from_millis(300));
         let c = text("later");
         writer.clip.write(&c).unwrap();
         assert_eq!(reader.next(3000), copied(&c));
-        let _owner = RawOwner::new(&s, None);
-        assert_eq!(reader.next(1500), None);
-        assert_eq!(reader.next(1500), Some(ClipEvent::Skipped(Skip::Invalid)));
+        let _owner = RawOwner::new(&s, Behaviour::Silent);
+        assert_eq!(reader.next(4000), None);
+        assert_eq!(reader.next(2000), Some(ClipEvent::Skipped(Skip::TimedOut)));
     }
 
     #[test]
@@ -872,5 +932,137 @@ mod tests {
         let start = Instant::now();
         assert!(matches!(clip.write(&text("a")), Err(Error::Clipboard(w)) if w == why));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_slow_program_may_take_its_time() {
+        let Some(env) = display() else { return };
+        let s = selection();
+        let reader = Side::new(&env, &s);
+        let _owner = RawOwner::new(
+            &s,
+            Behaviour::Pieces {
+                sent: 6,
+                pause: Duration::from_secs(1),
+                leaves: false,
+            },
+        );
+        assert_eq!(reader.next(12_000), copied(&text(&"x".repeat(6000))));
+    }
+
+    #[test]
+    fn a_program_leaving_halfway_costs_only_that_copy() {
+        let Some(env) = display() else { return };
+        let s = selection();
+        let (writer, reader) = (Side::new(&env, &s), Side::new(&env, &s));
+        let _owner = RawOwner::new(
+            &s,
+            Behaviour::Pieces {
+                sent: 2,
+                pause: Duration::ZERO,
+                leaves: true,
+            },
+        );
+        assert_eq!(reader.next(8000), Some(ClipEvent::Skipped(Skip::TimedOut)));
+        let c = text("later");
+        writer.clip.write(&c).unwrap();
+        assert_eq!(reader.next(3000), copied(&c));
+    }
+
+    /// A real GTK program using our private selection as its clipboard.
+    const GTK: &str = r#"
+import sys, hashlib
+try:
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+except (ImportError, ValueError):
+    sys.exit(77)
+if not Gtk.init_check(None)[0]:
+    sys.exit(77)
+action, selection, file = sys.argv[1:]
+board = Gtk.Clipboard.get(Gdk.Atom.intern(selection, False))
+if action == "read-text":
+    sys.stdout.buffer.write(board.wait_for_text().encode())
+elif action == "read-image":
+    sys.stdout.buffer.write(board.wait_for_image().get_pixels())
+else:
+    if action == "own-text":
+        board.set_text(open(file, encoding="utf-8", newline="").read(), -1)
+    else:
+        board.set_image(GdkPixbuf.Pixbuf.new_from_file(file))
+    GLib.timeout_add_seconds(20, Gtk.main_quit)
+    Gtk.main()
+"#;
+
+    fn gtk(action: &str, selection: &str, file: &std::path::Path) -> std::process::Command {
+        let mut c = std::process::Command::new("python3");
+        c.args(["-I", "-c", GTK, action, selection])
+            .arg(file)
+            .env("GDK_BACKEND", "x11");
+        c
+    }
+
+    fn pixels(c: &Content) -> Vec<u8> {
+        image::load_from_memory(c.bytes())
+            .unwrap()
+            .into_rgba8()
+            .into_raw()
+    }
+
+    #[test]
+    fn gtk_reads_what_we_write() {
+        let Some(env) = display() else { return };
+        let s = selection();
+        let writer = Side::new(&env, &s);
+        let none = std::path::Path::new("");
+        let t = text("你好 👋\n\ttext");
+        writer.clip.write(&t).unwrap();
+        let out = gtk("read-text", &s, none).output().unwrap();
+        if out.status.code() == Some(77) {
+            eprintln!("skipped: no GTK 3 for Python");
+            return;
+        }
+        assert!(out.stdout == t.bytes(), "{out:?}");
+        let i = noise(1300, 1000);
+        writer.clip.write(&i).unwrap();
+        let out = gtk("read-image", &s, none).output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout == pixels(&i), "{} bytes", out.stdout.len());
+    }
+
+    #[test]
+    fn we_read_what_gtk_writes() {
+        let Some(env) = display() else { return };
+        let d = tempfile::tempdir().unwrap();
+        for (action, c) in [
+            ("own-text", text("你好 👋\n\ttext")),
+            ("own-image", noise(1300, 1000)),
+        ] {
+            let s = selection();
+            let reader = Side::new(&env, &s);
+            let file = d.path().join(action);
+            std::fs::write(&file, c.bytes()).unwrap();
+            let mut program = gtk(action, &s, &file).spawn().unwrap();
+            let event = reader.next(15_000);
+            if program
+                .try_wait()
+                .unwrap()
+                .is_some_and(|x| x.code() == Some(77))
+            {
+                eprintln!("skipped: no GTK 3 for Python");
+                return;
+            }
+            let _ = program.kill();
+            let _ = program.wait();
+            let Some(ClipEvent::Copied { content, .. }) = event else {
+                panic!("{action}: {event:?}")
+            };
+            match &c {
+                Content::Text(_) => assert_eq!(content, c),
+                Content::Image(_) => assert!(pixels(&content) == pixels(&c)),
+            }
+        }
     }
 }

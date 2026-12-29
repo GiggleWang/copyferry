@@ -13,9 +13,11 @@ pub enum Kind {
     Image,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Image {
     pub png: Vec<u8>,
+    /// A small PNG for lists. Empty when read back from the history.
+    pub thumb: Vec<u8>,
     pub width: u32,
     pub height: u32,
 }
@@ -35,6 +37,8 @@ pub enum Skip {
     Sensitive,
     Files,
     IgnoredApp,
+    /// The program did not deliver what it offered.
+    TimedOut,
 }
 
 /// Platform types reduced to what matters here.
@@ -80,7 +84,11 @@ pub fn choose(formats: &[Format]) -> Result<Format, Skip> {
         .ok_or(Skip::Empty)
 }
 
-pub fn text(bytes: Vec<u8>) -> Result<Content, Skip> {
+pub fn text(mut bytes: Vec<u8>) -> Result<Content, Skip> {
+    // Some programs include the terminator of a C string.
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
     if bytes.is_empty() {
         return Err(Skip::Empty);
     }
@@ -144,7 +152,26 @@ fn check_image(bytes: &[u8]) -> Result<Content, Skip> {
     if png.len() > MAX_PNG {
         return Err(Skip::TooLarge);
     }
-    Ok(Content::Image(Image { png, width, height }))
+    Ok(Content::Image(Image {
+        png,
+        thumb: thumbnail(decoded).ok_or(Skip::Invalid)?,
+        width,
+        height,
+    }))
+}
+
+const THUMB_SIDE: u32 = 256;
+
+/// A PNG that fits a square of `THUMB_SIDE` pixels.
+pub(crate) fn thumbnail(full: image::DynamicImage) -> Option<Vec<u8>> {
+    let small = if full.width().max(full.height()) > THUMB_SIDE {
+        full.thumbnail(THUMB_SIDE, THUMB_SIDE)
+    } else {
+        full
+    };
+    let mut out = Cursor::new(Vec::new());
+    small.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }
 
 impl Content {
@@ -176,6 +203,15 @@ impl Content {
             .into()
     }
 }
+
+/// Equal originals are equal images, with or without a thumbnail.
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.png == other.png
+    }
+}
+
+impl Eq for Image {}
 
 // Clipboard bytes must not reach logs, not even through a stray {:?}.
 impl std::fmt::Debug for Content {
@@ -266,6 +302,9 @@ pub(crate) mod tests {
         assert_eq!(text(vec![]), Err(Skip::Empty));
         assert_eq!(text(vec![0xff, 0xfe]), Err(Skip::Invalid));
         assert_eq!(text(b"a\0b".to_vec()), Err(Skip::Invalid));
+        // Some programs include the terminator of a C string.
+        assert_eq!(text(b"a\0".to_vec()), text(b"a".to_vec()));
+        assert_eq!(text(b"\0".to_vec()), Err(Skip::Empty));
     }
 
     #[test]
@@ -300,6 +339,7 @@ pub(crate) mod tests {
         assert_eq!(t("a").digest(), t("a").digest());
         assert_ne!(t("a").digest(), t("b").digest());
         let same_bytes = Content::Image(Image {
+            thumb: Vec::new(),
             png: b"a".to_vec(),
             width: 1,
             height: 1,
@@ -319,5 +359,20 @@ pub(crate) mod tests {
             contain_panic(|| -> Result<(), Skip> { panic!("decoder bug") }),
             Err(Skip::Invalid)
         );
+    }
+
+    #[test]
+    fn images_come_with_a_thumbnail() {
+        for (w, h, want) in [
+            (600, 300, (256, 128)),
+            (20, 10, (20, 10)),
+            (8000, 1, (256, 1)),
+        ] {
+            let Ok(Content::Image(i)) = image(&png(w, h)) else {
+                panic!()
+            };
+            let thumb = image::load_from_memory(&i.thumb).unwrap();
+            assert_eq!((thumb.width(), thumb.height()), want);
+        }
     }
 }
