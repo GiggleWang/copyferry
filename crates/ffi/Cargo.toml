@@ -1,0 +1,22 @@
+[package]
+name = "copyferry-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# A fake clipboard and prepared entries, so tests never touch the real clipboard.
+test-util = ["copyferry-core/test-util"]
+
+[dependencies]
+base64.workspace = true
+copyferry-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

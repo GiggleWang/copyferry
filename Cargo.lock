@@ -220,6 +220,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "copyferry-ffi"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "copyferry-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
