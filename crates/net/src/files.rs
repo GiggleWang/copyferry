@@ -98,7 +98,7 @@ pub struct Files {
     pub roads: watch::Sender<Roads>,
     store: Arc<Store>,
     /// Those that others opened, oldest first.
-    guests: Mutex<Vec<Connection>>,
+    guests: Mutex<Vec<(Ground, Connection)>>,
     /// The one that we opened.
     own: Mutex<Option<(Ground, Connection)>>,
 }
@@ -146,10 +146,20 @@ impl Files {
     pub fn part(&self) {
         self.board.cancel_all("配对已取消");
         let guests = std::mem::take(&mut *lock(&self.guests));
-        let own = lock(&self.own).take().map(|(_, conn)| conn);
-        for conn in guests.iter().chain(&own) {
+        let own = lock(&self.own).take();
+        for (_, conn) in guests.iter().chain(&own) {
             end(conn, close::UNPAIRED, b"");
         }
+    }
+
+    /// How much has arrived from the other side over this ground. If it grows,
+    /// somebody is there, even if answers wait behind the content of a file.
+    pub fn heard(&self, ground: &Ground) -> u64 {
+        let guests = lock(&self.guests);
+        let own = lock(&self.own);
+        let all = guests.iter().chain(own.iter());
+        let here = all.filter(|(g, _)| g == ground);
+        here.map(|(_, conn)| conn.stats().udp_rx.datagrams).sum()
     }
 
     /// Tells everyone who watches: soon when something begins or ends, and now
@@ -319,14 +329,14 @@ impl Files {
     // Receiving
 
     /// Takes files from the paired computer for as long as it stays.
-    pub async fn receive(self: Arc<Self>, conn: Connection) {
+    pub async fn receive(self: Arc<Self>, ground: Ground, conn: Connection) {
         {
             let mut guests = lock(&self.guests);
-            guests.retain(|c| c.close_reason().is_none());
+            guests.retain(|(_, c)| c.close_reason().is_none());
             if guests.len() >= MAX_CONNECTIONS {
-                end(&guests.remove(0), close::REPLACED, b"");
+                end(&guests.remove(0).1, close::REPLACED, b"");
             }
-            guests.push(conn.clone());
+            guests.push((ground, conn.clone()));
         }
         while let Ok((mut tx, rx)) = conn.accept_bi().await {
             let mut rx = Lines::new(rx);

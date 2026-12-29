@@ -85,7 +85,11 @@ pub struct Announcer {
 impl Announcer {
     /// Call with every change.
     pub fn news(&mut self, all: &[Transfer], peer: &str) -> Vec<News> {
-        self.noted.retain(|id| all.iter().any(|t| t.id == *id));
+        // One that failed may come back and arrive after all.
+        let active = |id: u64| all.iter().any(|t| t.id == id && t.state.is_active());
+        (self.ended.iter_mut()).for_each(|ended| ended.retain(|t| !active(t.id)));
+        let listed = |id: u64| all.iter().any(|t| t.id == id);
+        self.noted.retain(|id| listed(*id) && !active(*id));
         for t in all.iter().filter(|t| !t.state.is_active()) {
             if !self.noted.contains(&t.id) {
                 self.noted.push(t.id);
@@ -226,6 +230,31 @@ pub(crate) mod tests {
             texts(&a.news(&[sent], "desk")),
             [("已发送 c.zip", "到 desk", false)]
         );
+    }
+
+    #[test]
+    fn a_failure_that_turns_out_well_is_news_again() {
+        let mut a = Announcer::default();
+        let mut one = transfer(1, "a.zip", true, Failed);
+        assert!(a.news(std::slice::from_ref(&one), "desk")[0].failed);
+        one.state = Running;
+        assert!(a.news(std::slice::from_ref(&one), "desk").is_empty());
+        one.state = Done;
+        assert!(!a.news(std::slice::from_ref(&one), "desk")[0].failed);
+        // Nor is a failure mentioned that nobody was told about yet.
+        let other = transfer(2, "b", true, Running);
+        let mut two = transfer(3, "c", true, Failed);
+        assert!(a.news(&[other.clone(), two.clone()], "desk").is_empty());
+        two.state = Running;
+        assert!(a.news(&[other.clone(), two.clone()], "desk").is_empty());
+        two.state = Done;
+        let other = Transfer {
+            state: Done,
+            ..other
+        };
+        let news = a.news(&[other, two], "desk");
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].title, "收到 2 个文件");
     }
 
     #[test]

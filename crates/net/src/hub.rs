@@ -117,6 +117,8 @@ struct Live {
     run: u64,
     replies: mpsc::Sender<Message>,
     pulse: Pulse,
+    /// What files on the same ground had brought when we last looked.
+    heard: u64,
 }
 
 /// Entering a code of the other computer.
@@ -427,7 +429,7 @@ impl Hub {
                         drop(place);
                         let peer = lock(&gate).peer;
                         if peer == Some(conn.remote_id()) {
-                            files.receive(conn).await;
+                            files.receive(at, conn).await;
                         } else {
                             end(&conn, close::REFUSED, b"");
                         }
@@ -556,6 +558,10 @@ impl Hub {
 
         let mut lost = vec![];
         for l in &mut self.live {
+            let heard = self.files.heard(&l.ground);
+            if heard > std::mem::replace(&mut l.heard, heard) {
+                l.pulse.heard(now);
+            }
             match l.pulse.check(now, self.pace.ping, self.pace.patience) {
                 Beat::Dead => lost.push(l.id),
                 Beat::Later(at) => wake = wake.min(at),
@@ -793,6 +799,7 @@ impl Hub {
             run: s.about.run,
             replies,
             pulse: Pulse::new(Instant::now()),
+            heard: 0,
         }
     }
 
@@ -1010,12 +1017,18 @@ impl Hub {
     /// Lets files take the line in use.
     fn show_roads(&self) {
         let active = self.live.iter().find(|l| Some(l.id) == self.active);
-        let post = active.and_then(|l| self.posts.iter().find(|p| p.ground == l.ground));
-        let best = post.and_then(|post| {
+        let best = active.and_then(|l| {
+            let post = self.posts.iter().find(|p| p.ground == l.ground)?;
+            let known = self.targets(post, None).map(|to| to.addrs);
+            // Maybe only the other side could find us. The way back is that of
+            // the connection we have.
+            let paths = l.conn.paths();
+            let used = paths.iter().map(|p| p.remote_addr().clone());
+            let to = known.into_iter().flatten().chain(used);
             Some(Road {
                 ground: post.ground.clone(),
                 endpoint: post.endpoint.clone(),
-                to: self.targets(post, None)?,
+                to: EndpointAddr::from_parts(l.conn.remote_id(), to),
             })
         });
         let open = self.live.iter().map(|l| l.ground.clone()).collect();

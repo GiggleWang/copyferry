@@ -1457,3 +1457,146 @@ fn an_older_partner_is_not_sent_files() {
     let reply = a.try_send(&[&a.file("f", b"x")]);
     assert!(error(&reply).contains("更新"), "{}", explain(&reply));
 }
+
+/// On a slow line, answers wait behind the content of a file.
+#[test]
+fn a_file_that_moves_shows_that_the_other_side_is_there() {
+    let (a, mut b) = paired(&[1]);
+    b.stop();
+    until("alone", || !a.connected());
+    let slow = Stranger::new(b.key());
+    let line = slow.connect(&a, 1);
+    // Never answers when asked whether it is there.
+    let _streams = slow.enter(&line);
+    let files = slow.connect_for_files(&a, 1);
+    slow.runtime.block_on(async {
+        let (mut tx, rx) = files.open_bi().await.unwrap();
+        let mut rx = Lines::new(rx);
+        let offer = serde_json::json!({ "key": 1, "name": "f", "size": 1 << 30 });
+        wire::write(&mut tx, &offer).await.unwrap();
+        let _: serde_json::Value = wire::read(&mut rx).await.unwrap();
+        for _ in 0..40 {
+            tx.write_all(&[0; 1000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    assert!(line.close_reason().is_none(), "while it moves");
+    until("noticed later", || line.close_reason().is_some());
+}
+
+/// Passes packets on at a limited speed, with a long queue like many routers
+/// at home. Drops what does not fit. Leads from the first address to `to`.
+fn slow_road(
+    from: std::net::UdpSocket,
+    out: std::net::UdpSocket,
+    to: Arc<Mutex<Option<SocketAddr>>>,
+    back: Arc<Mutex<Option<SocketAddr>>>,
+    speed: f64,
+    queue: Duration,
+) {
+    let (tx, rx) = channel::<(Instant, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut free = Instant::now();
+        let mut packet = [0; 65_536];
+        while let Ok((n, sender)) = from.recv_from(&mut packet) {
+            *back.lock().unwrap() = Some(sender);
+            let now = Instant::now();
+            free = free.max(now);
+            if free - now < queue {
+                free += Duration::from_secs_f64(n as f64 / speed);
+                if tx.send((free, packet[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok((at, packet)) = rx.recv() {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            if let Some(to) = *to.lock().unwrap() {
+                let _ = out.send_to(&packet, to);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_slow_line_is_slow_but_does_not_break() {
+    // One side has only IPv6 and the other only IPv4, so there is no way
+    // around the slow road between them.
+    let networks = Networks::default();
+    let mut a = Computer::new("a", &networks, &[]);
+    let mut b = Computer::new("b", &networks, &[]);
+    let v6 = |port| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    let v4 = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let (at_a, at_b) = (v6(free_port()), v4(free_port()));
+    a.stop();
+    b.stop();
+    a.place
+        .grounds
+        .lock()
+        .unwrap()
+        .push((1, Ground::Tunnel(at_a)));
+    b.place
+        .grounds
+        .lock()
+        .unwrap()
+        .push((1, Ground::Tunnel(at_b)));
+    let near_b = UdpSocket::bind(v4(0)).unwrap();
+    let near_a = UdpSocket::bind(v6(0)).unwrap();
+    let door = near_b.local_addr().unwrap();
+    networks.lock().unwrap().insert(door.port(), 1);
+    let a_is = Arc::new(Mutex::new(Some(at_a)));
+    let b_is = Arc::new(Mutex::new(None));
+    let (speed, queue) = (1_000_000.0, Duration::from_secs(4));
+    let copy = |s: &UdpSocket| s.try_clone().unwrap();
+    slow_road(
+        copy(&near_b),
+        copy(&near_a),
+        a_is.clone(),
+        b_is.clone(),
+        speed,
+        queue,
+    );
+    slow_road(near_a, near_b, b_is, a_is, speed, queue);
+    a.start();
+    b.start();
+    let mut code = Code::parse(&a.code()).unwrap();
+    code.addresses = vec![door];
+    let reply = b.pair(&code.to_text());
+    assert!(reply == Reply::Done, "{}", explain(&reply));
+    until("connected", || a.connected() && b.connected());
+
+    let content = noise(5_000_000);
+    let start = Instant::now();
+    a.send(&[&a.file("f", &content)]);
+    until("on its way", || b.moves());
+    let mut clips = 0;
+    while a.states() != [Done] {
+        assert!(
+            a.connected() && b.connected(),
+            "after {:?}",
+            start.elapsed()
+        );
+        assert_eq!(a.states(), [Moving]);
+        let next = text(&format!("clip {clips}"));
+        if clips == 0 || b.received().len() >= clips {
+            let asked = Instant::now();
+            a.copy(&next);
+            clips += 1;
+            while b.received().len() < clips && a.states() != [Done] {
+                assert!(
+                    a.connected() && b.connected(),
+                    "after {:?}",
+                    start.elapsed()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let time = asked.elapsed();
+            assert!(time < Duration::from_secs(4), "{time:?}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(b.states(), [Done]);
+    assert!(std::fs::read(b.downloads().join("f")).unwrap() == content);
+}

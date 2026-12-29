@@ -81,6 +81,23 @@ struct TransferTests {
                 == [News(title: "已发送 c.zip", text: "到 desk", path: nil)])
     }
 
+    @Test func aFailureThatTurnsOutWellIsNewsAgain() {
+        var announcer = Announcer()
+        func news(_ states: Transfer.State...) -> [String] {
+            let all = states.enumerated().map {
+                transfer(UInt64($0.offset), "a\($0.offset)", incoming: true, $0.element)
+            }
+            return announcer.news(all, peer: "desk").map(\.title)
+        }
+        #expect(news(.failed) == ["a0 未能接收"])
+        #expect(news(.running) == [])
+        #expect(news(.done) == ["收到 a0"])
+        // Nor is a failure mentioned that nobody was told about yet.
+        #expect(news(.done, .running, .failed) == [])
+        #expect(news(.done, .running, .running) == [])
+        #expect(news(.done, .done, .done) == ["收到 2 个文件"])
+    }
+
     @Test func failuresAreToldApartAndOwnDecisionsAreNotNews() {
         var announcer = Announcer()
         let all = [

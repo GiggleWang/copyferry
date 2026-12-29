@@ -79,6 +79,10 @@ public struct Announcer {
     /// Call with every change.
     public mutating func news(_ all: [Transfer], peer: String) -> [News] {
         noted.formIntersection(all.map(\.id))
+        // One that failed may come back and arrive after all.
+        let active = Set(all.filter(\.state.isActive).map(\.id))
+        noted.subtract(active)
+        ended.removeAll { active.contains($0.id) }
         for t in all where !t.state.isActive && noted.insert(t.id).inserted {
             ended.append(t)
         }
