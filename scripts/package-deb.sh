@@ -23,6 +23,7 @@ pkg="$stage/pkg"
 mkdir -p \
   "$pkg/DEBIAN" \
   "$pkg/usr/bin" \
+  "$pkg/usr/share/doc/copyferry" \
   "$pkg/usr/share/applications" \
   "$pkg/usr/share/icons/hicolor/scalable/apps"
 
@@ -30,6 +31,14 @@ install -m 755 "$built/copyferry" "$pkg/usr/bin/copyferry"
 install -m 755 "$built/copyferry-ui" "$pkg/usr/bin/copyferry-ui"
 install -m 644 "packaging/linux/$id.desktop" "$pkg/usr/share/applications/$id.desktop"
 install -m 644 "packaging/linux/$id.svg" "$pkg/usr/share/icons/hicolor/scalable/apps/$id.svg"
+
+scripts/third-party.py "$(rustc -vV | sed -n 's/^host: //p')" copyferry copyferry-ui >"$stage/third-party"
+{
+  cat LICENSE
+  echo
+  cat "$stage/third-party"
+} >"$pkg/usr/share/doc/copyferry/copyright"
+chmod 644 "$pkg/usr/share/doc/copyferry/copyright"
 
 depends="libgtk-4-1, libadwaita-1-0"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then

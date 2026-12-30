@@ -16,6 +16,9 @@ cp "$bin/Copyferry" "$app/Contents/MacOS/"
 cp target/mac/release/copyferry "$app/Contents/Helpers/"
 cp mac/Resources/AppIcon.icns "$app/Contents/Resources/"
 cp mac/Resources/Info.plist "$app/Contents/"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+scripts/third-party.py "$(rustc -vV | sed -n 's/^host: //p')" copyferry copyferry-ffi \
+  >"$app/Contents/Resources/THIRD-PARTY-LICENSES.txt"
 strip -x "$app/Contents/MacOS/Copyferry" "$app/Contents/Helpers/copyferry"
 
 plist=$app/Contents/Info.plist

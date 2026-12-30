@@ -26,6 +26,11 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 
+dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/share/doc/copyferry/copyright >/tmp/copyright
+for holder in GiggleWang iroh rusqlite gtk4; do
+  grep -q "$holder" /tmp/copyright || fail "the license of $holder is missing"
+done
+
 sudo apt-get install -y "$deb"
 [ "$(copyferry --version)" = "copyferry $version" ] || fail "the program is not version $version"
 copyferry autostart on

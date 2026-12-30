@@ -371,3 +371,7 @@ scripts/package-deb.sh    # -> dist/copyferry_<ver>_<arch>.deb
   git tag -a v0.2.0 -m "copyferry v0.2.0"
   git push origin v0.2.0
   ```
+
+## 许可证
+
+[MIT](LICENSE)。安装包内附有所用开源库的许可声明；`vendor/` 中修改过的库沿用各自的许可证（MIT 或 Apache-2.0）。

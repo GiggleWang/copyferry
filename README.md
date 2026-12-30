@@ -372,3 +372,7 @@ scripts/package-deb.sh    # -> dist/copyferry_<ver>_<arch>.deb
   git tag -a v0.2.0 -m "copyferry v0.2.0"
   git push origin v0.2.0
   ```
+
+## License
+
+[MIT](LICENSE). The packages include the licenses of all bundled libraries; the patched libraries in `vendor/` keep their own (MIT or Apache-2.0).
