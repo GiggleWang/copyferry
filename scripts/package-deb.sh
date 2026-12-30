@@ -4,7 +4,7 @@ set -eu
 umask 022
 cd "$(dirname "$0")/.."
 
-version=${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$version" ] || { echo "no version in Cargo.toml" >&2; exit 1; }
 arch=$(dpkg --print-architecture)
 
@@ -61,7 +61,23 @@ Description: Clipboard history, sync, file transfer and Moonlight streaming
  and Moonlight/Sunshine streaming relay between Mac and Linux.
 EOF
 
-cat >"$pkg/DEBIAN/postinst" <<'EOF'
+# The service belongs to each user, so the package has to reach into their
+# sessions. A copyferry installed elsewhere is left alone.
+for_each_service=$(cat <<'EOF'
+for_each_service() {
+  for session in /run/user/*; do
+    [ -S "$session/systemd/private" ] || continue
+    user="${session##*/}@"
+    timeout 30 systemctl --user -M "$user" show -p ExecStart --value copyferry.service 2>/dev/null |
+      grep -q 'path=/usr/bin/copyferry ' || continue
+    timeout 30 systemctl --user -M "$user" "$@" copyferry.service || true
+  done
+}
+EOF
+)
+
+{
+  cat <<'EOF'
 #!/bin/sh
 set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -71,6 +87,24 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
 fi
 EOF
+  echo "$for_each_service"
+  cat <<'EOF'
+# An upgrade: replace the services that still run the old program.
+if [ "$1" = configure ] && [ -n "${2:-}" ]; then
+  for_each_service try-restart
+fi
+EOF
+} >"$pkg/DEBIAN/postinst"
+
+{
+  printf '#!/bin/sh\nset -e\n'
+  echo "$for_each_service"
+  cat <<'EOF'
+if [ "$1" = remove ]; then
+  for_each_service disable --now
+fi
+EOF
+} >"$pkg/DEBIAN/prerm"
 
 cat >"$pkg/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
@@ -82,7 +116,7 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
 fi
 EOF
-chmod 755 "$pkg/DEBIAN/postinst" "$pkg/DEBIAN/postrm"
+chmod 755 "$pkg/DEBIAN/postinst" "$pkg/DEBIAN/prerm" "$pkg/DEBIAN/postrm"
 
 mkdir -p dist
 deb="dist/copyferry_${version}_${arch}.deb"

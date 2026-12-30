@@ -297,15 +297,14 @@ fn domain() -> String {
 
 #[cfg(target_os = "linux")]
 fn unit(exe: &Path) -> String {
-    let exe = exe
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%");
+    let path = exe.to_string_lossy().replace('%', "%%");
+    let exe = path.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "[Unit]
 Description=copyferry 剪贴板历史
 After=graphical-session.target
+# Without it, a removed program would be started again every five seconds.
+ConditionFileIsExecutable={path}
 
 [Service]
 ExecStart=\"{exe}\" daemon
@@ -506,6 +505,16 @@ mod tests {
     fn logging_out_does_not_stop_the_service() {
         let unit = unit(Path::new("/x"));
         assert!(!unit.contains("PartOf") && unit.contains("WantedBy=graphical-session.target"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removed_program_is_not_started_again_and_again() {
+        // The path ends with the line, so quotes would become part of it.
+        let unit = unit(Path::new("/a \"b\" 100%/copyferry"));
+        let condition = "ConditionFileIsExecutable=/a \"b\" 100%%/copyferry\n";
+        let at = unit.find(condition).expect(&unit);
+        assert!(at < unit.find("[Service]").unwrap());
     }
 
     #[cfg(target_os = "linux")]

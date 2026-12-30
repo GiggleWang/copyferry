@@ -25,7 +25,7 @@
 
 **copyferry 将这四件事收进同一个轻量级原生程序里：**
 
-- **纯原生体验，极低占用** — 核心引擎用 Rust 编写（SQLite 存储），macOS 端采用原生 AppKit / Swift，Linux 端采用原生 GTK 4 + libadwaita，并提供两端一致的完整 CLI。无 Electron、无内嵌浏览器。
+- **纯原生体验，极低占用** — 核心引擎用 Rust 编写（SQLite 存储），macOS 端采用原生 AppKit / Swift，Linux 端采用原生 GTK 4 + libadwaita，并提供两端共用的完整 CLI。无 Electron、无内嵌浏览器。
 - **无需管理员权限、不建虚拟网卡** — 全用户态运行，通过绑定物理网卡与 UDP 打洞直连，不依赖 `sudo` 或提权弹窗。
 - **一条加密通道承载全部业务** — 基于 [iroh](https://www.iroh.computer)（QUIC + TLS 1.3），多条线路并行保活，断线与切换线路时串流不断、剪贴板不丢。
 
@@ -37,9 +37,9 @@
 | --- | --- |
 | **剪贴板历史** | 本地 SQLite 记录文字（≤ 1 MiB）与图片（≤ 20 MiB / 1600 万像素），支持实时搜索、内容与图片预览、置顶、暂停记录及密码管理器忽略名单。 |
 | **跨设备实时同步** | 两台电脑通过一次性配对码绑定，新复制的文字与图片经端到端加密自动双向同步，并记入双方历史。 |
-| **点对点文件互传** | 单文件最大 **64 GB**、单次最多 **200 个**，独立 QUIC 连接不阻塞剪贴板；全程 **SHA-256** 完整性校验，断线自动切线续传，同名自动编号不覆盖。 |
+| **点对点文件互传** | 单文件最大 **64 GB**、单次最多 **200 个**，独立 QUIC 连接不阻塞剪贴板；全程 **SHA-256** 完整性校验，断线后自动换线从头重传（最多 3 次），同名自动编号不覆盖。 |
 | **Moonlight 串流通道** | Moonlight 只需固定添加 `127.0.0.1` 一台主机，底层线路可在菜单栏随时热切换；专用数据报通道关闭丢包降速、打 **DSCP AF41** 视频标记、大包自动分片重组，绝不走公共中继。 |
-| **原生界面 + 完整 CLI** | macOS 菜单栏常驻、Linux StatusNotifier 托盘图标与应用列表入口；两端命令行完全一致，SSH 下同样可用。 |
+| **原生界面 + 完整 CLI** | macOS 菜单栏常驻、Linux StatusNotifier 托盘图标与应用列表入口；两端共用同一套命令行，SSH 下同样可用。 |
 
 ---
 
@@ -104,7 +104,7 @@
 > [!NOTE]
 > 发布包目前使用本地临时签名（ad-hoc），未经 Apple 公证。首次打开时如被系统拦截，请在「系统设置 → 隐私与安全性」中点击允许。首次配对、读取剪贴板或接收文件时，按系统提示授予「本地网络 / 剪贴板 / 下载文件夹」权限即可。
 
-### Linux（Ubuntu 24.04+ / Debian，`amd64`）
+### Linux（Ubuntu 24.04+ / Debian 13+，`amd64`）
 
 1. 在 Releases 页面下载 `copyferry_<version>_amd64.deb`。
 2. 安装并启用登录自启：
@@ -113,6 +113,7 @@
    copyferry autostart on
    ```
    装完后即可在系统应用列表与状态栏看到 `copyferry`。
+3. 升级时安装新的 `.deb` 即可，正在运行的后台服务会自动换成新版本。
 
 > [!TIP]
 > 托盘图标依赖桌面支持 StatusNotifier（Ubuntu、KDE 默认内置；纯 GNOME 请安装 AppIndicator 扩展）。无托盘图标时，后台记录、应用列表窗口与命令行依然完全可用。
@@ -268,7 +269,7 @@ copyferry/
 
 ## 命令行
 
-macOS 与 Linux 的命令行完全一致：
+macOS 与 Linux 使用同一套命令行，仅个别选项只在 Linux 上可用（见说明）：
 
 | 命令 | 说明 |
 | --- | --- |
@@ -363,8 +364,10 @@ scripts/package-deb.sh    # -> dist/copyferry_<ver>_<arch>.deb
 ### 发布流程（GitHub Actions）
 
 - 每次推送到 `main` 或发起 PR 会触发 [CI](.github/workflows/ci.yml)（Linux + macOS 全套检查与测试）以及 [Release](.github/workflows/release.yml) 产物预构建。
-- 推送 `v*` 标签即可自动构建 `.dmg`、`.deb`、`SHA256SUMS.txt` 并发布到 GitHub Releases：
+- 发布时先修改 `Cargo.toml` 中的 `version` 并提交，再推送同名的 `v*` 标签（两者不一致时发布会失败）。之后会自动构建 `.dmg`、`.deb`、`SHA256SUMS.txt` 并发布到 GitHub Releases：
   ```sh
+  # Cargo.toml: version = "0.2.0"
+  cargo update --workspace && git commit -am "Release 0.2.0" && git push
   git tag -a v0.2.0 -m "copyferry v0.2.0"
   git push origin v0.2.0
   ```

@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -29,6 +32,11 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --locked --workspace --all-features
+      # They are not part of the workspace.
+      - name: Test the patched libraries
+        run: |
+          cargo test --manifest-path vendor/noq-udp/Cargo.toml --target-dir target/vendor
+          cargo test --manifest-path vendor/noq-proto/Cargo.toml --target-dir target/vendor --features ring
 
   macos:
     runs-on: macos-15
@@ -42,5 +50,7 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Rust tests
         run: cargo test --locked --all-features
+      - name: Test the patched UDP library
+        run: cargo test --manifest-path vendor/noq-udp/Cargo.toml --target-dir target/vendor --features fast-apple-datapath
       - name: Swift tests
         run: sh scripts/mac.sh test

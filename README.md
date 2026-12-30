@@ -37,9 +37,9 @@ Working across a Mac and a Linux workstation usually means juggling separate too
 | --- | --- |
 | **Clipboard History** | Local SQLite store for text (up to 1 MiB) and images (up to 20 MiB / 16 MP), with instant search, rich preview, pinning, pause timer, and password-manager ignore list. |
 | **Real-Time Sync** | One-time pairing code links two machines; newly copied text and images sync automatically over E2E-encrypted QUIC and appear in both histories. |
-| **P2P File Transfer** | Up to **64 GB** per file and **200 files** per batch over a dedicated QUIC connection that never stalls clipboard sync. End-to-end **SHA-256** verification, automatic failover retry, and collision-free naming. |
+| **P2P File Transfer** | Up to **64 GB** per file and **200 files** per batch over a dedicated QUIC connection that never stalls clipboard sync. End-to-end **SHA-256** verification, automatic resend from the start over another route (up to 3 attempts), and collision-free naming. |
 | **Moonlight Streaming Relay** | Add a single fixed host (`127.0.0.1`) in Moonlight and switch routes live from the menu bar. Dedicated datagram channel with congestion-control bypass, **DSCP AF41** video marking, automatic large-packet fragmentation/reassembly, and strict no-relay policy. |
-| **Native UI + Identical CLI** | macOS menu bar app, Linux StatusNotifier tray icon & app launcher entry, and a consistent CLI on both platforms that works seamlessly over SSH. |
+| **Native UI + Shared CLI** | macOS menu bar app, Linux StatusNotifier tray icon & app launcher entry, and a consistent CLI on both platforms that works seamlessly over SSH. |
 
 ---
 
@@ -104,7 +104,7 @@ Download prebuilt packages directly from **[GitHub Releases](https://github.com/
 > [!NOTE]
 > Release builds are ad-hoc signed and not notarized with Apple. On first launch, allow the app under **System Settings → Privacy & Security**. Grant Local Network, Clipboard, and Downloads permissions when prompted so pairing, sync, and file transfers work smoothly.
 
-### Linux (Ubuntu 24.04+ / Debian, `amd64`)
+### Linux (Ubuntu 24.04+ / Debian 13+, `amd64`)
 
 1. Download `copyferry_<version>_amd64.deb` from Releases.
 2. Install and enable background autostart:
@@ -113,6 +113,7 @@ Download prebuilt packages directly from **[GitHub Releases](https://github.com/
    copyferry autostart on
    ```
    `copyferry` will appear in your application launcher and system tray.
+3. To upgrade, install the new `.deb`; the running background service switches to the new version by itself.
 
 > [!TIP]
 > The tray icon uses StatusNotifier (built into Ubuntu and KDE; plain GNOME requires an AppIndicator extension). Even without a tray icon, background recording, launcher windows, and CLI work in full.
@@ -269,7 +270,7 @@ For full architectural rationale and benchmarks, see the **[Design Document](doc
 
 ## CLI Reference
 
-The CLI is identical on macOS and Linux:
+macOS and Linux share one CLI; a few options are Linux-only, as noted:
 
 | Command | Description |
 | --- | --- |
@@ -364,8 +365,10 @@ scripts/package-deb.sh    # -> dist/copyferry_<ver>_<arch>.deb
 ### CI & Releases (GitHub Actions)
 
 - Every push to `main` and pull request runs [CI](.github/workflows/ci.yml) (Linux + macOS lint & tests) and pre-builds installer artifacts via [Release](.github/workflows/release.yml).
-- Pushing a `v*` tag automatically builds `.dmg`, `.deb`, and `SHA256SUMS.txt` and publishes a GitHub Release:
+- To release, change `version` in `Cargo.toml`, commit it, then push the matching `v*` tag (the release fails if they differ). This builds `.dmg`, `.deb`, and `SHA256SUMS.txt` and publishes a GitHub Release:
   ```sh
+  # Cargo.toml: version = "0.2.0"
+  cargo update --workspace && git commit -am "Release 0.2.0" && git push
   git tag -a v0.2.0 -m "copyferry v0.2.0"
   git push origin v0.2.0
   ```
