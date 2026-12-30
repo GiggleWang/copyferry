@@ -1268,8 +1268,10 @@ fn either_side_can_cancel() {
     a.cancel(ids[1]);
     a.cancel(ids[0]);
     until("the rest goes on", || b.files() == ["small"]);
-    assert_eq!(a.states(), [Cancelled, Cancelled, Done]);
-    assert_eq!(b.states(), [Cancelled, Done]);
+    // The file has its name a little before anyone is told.
+    until("both know", || {
+        a.states() == [Cancelled, Cancelled, Done] && b.states() == [Cancelled, Done]
+    });
     assert_eq!(a.transfers()[0].why, None);
     assert_eq!(b.transfers()[0].why.as_deref(), Some("对方已取消"));
 
