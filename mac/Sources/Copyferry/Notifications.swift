@@ -24,15 +24,22 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
             guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true
             else { return }
             for item in news {
-                let content = UNMutableNotificationContent()
-                content.title = item.title
-                content.body = item.text
-                content.userInfo = item.path.map { ["path": $0] } ?? [:]
-                let id = UUID().uuidString
-                try? await center.add(.init(identifier: id, content: content, trigger: nil))
+                enqueue(item, on: center)
             }
         #endif
     }
+
+    #if !FAKE
+        private func enqueue(_ item: News, on center: UNUserNotificationCenter) {
+            let content = UNMutableNotificationContent()
+            content.title = item.title
+            content.body = item.text
+            content.userInfo = item.path.map { ["path": $0] } ?? [:]
+            let request = UNNotificationRequest(
+                identifier: UUID().uuidString, content: content, trigger: nil)
+            center.add(request, withCompletionHandler: nil)
+        }
+    #endif
 
     /// Also while one of our windows is in front.
     nonisolated func userNotificationCenter(

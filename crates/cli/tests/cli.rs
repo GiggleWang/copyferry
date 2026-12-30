@@ -538,7 +538,11 @@ fn a_file_can_be_given_up_on_both_ends() {
     let (a, b) = two();
     let dir = tempfile::tempdir().unwrap();
     let long = dir.path().join("long");
-    File::create(&long).unwrap().set_len(8 << 30).unwrap();
+    let free = rustix::fs::statvfs(b.dir.path())
+        .map(|s| s.f_bavail.saturating_mul(s.f_frsize))
+        .unwrap_or(2 << 30);
+    let size = (free / 2).clamp(256 << 20, 4 << 30);
+    File::create(&long).unwrap().set_len(size).unwrap();
     let start = |stderr: Stdio| {
         let long = long.to_str().unwrap();
         let mut c = command(a.dir.path(), &["send", long]);
