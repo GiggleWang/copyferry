@@ -1,185 +1,323 @@
-# copyferry
+<div align="center">
 
-Mac 和 Linux 的剪贴板历史工具，可以在两台电脑之间同步剪贴板、发送文件，并为 Moonlight 提供线路。Mac 上是菜单栏软件，Linux 上是状态栏图标和窗口，两个系统都有命令行。
+<img src="docs/assets/banner.jpg" width="880" alt="copyferry banner" />
 
-设计和取舍见[设计文档](docs/superpowers/specs/2026-12-29-copyferry-design.md)。
+<br />
 
-## Mac 软件
+**Native clipboard history, end-to-end encrypted sync, P2P file transfer, and Moonlight streaming relay between macOS and Linux.**
 
-需要 Xcode 和 [Rust](https://rustup.rs) 1.91 或更新版本。
+[![CI](https://github.com/GiggleWang/copyferry/actions/workflows/ci.yml/badge.svg)](https://github.com/GiggleWang/copyferry/actions/workflows/ci.yml)
+[![Release](https://github.com/GiggleWang/copyferry/actions/workflows/release.yml/badge.svg)](https://github.com/GiggleWang/copyferry/releases)
+![Platform](https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20Linux%20(GTK4)-0b4f6c)
+![Stack](https://img.shields.io/badge/built%20with-Rust%20%C2%B7%20Swift%20%C2%B7%20GTK4-1c8aa8)
+
+**English** · [简体中文](README.zh-CN.md)
+
+[Features](#features) · [Screenshots](#screenshots) · [Installation](#installation) · [Quick Start](#quick-start) · [Architecture](#architecture--networking) · [CLI](#cli-reference) · [Configuration](#configuration--privacy) · [Development](#development)
+
+</div>
+
+---
+
+## Why copyferry?
+
+Working across a Mac and a Linux workstation usually means juggling separate tools for clipboard history, cross-device sync, file transfers, and virtual VPN networking for Moonlight/Sunshine streaming—often requiring root privileges or constant IP reconfiguration.
+
+**copyferry unifies all four into a single lightweight native app:**
+
+- **Truly native, low footprint** — Rust core with SQLite storage, native Swift/AppKit on macOS, native GTK 4 + libadwaita on Linux, plus a full-featured CLI. No Electron or embedded browser.
+- **Zero root privileges, no TUN/VPN** — Runs completely in user space. Binds directly to physical interfaces and punches NAT holes over UDP without `sudo` or privilege prompts.
+- **One encrypted P2P channel for everything** — Powered by [iroh](https://www.iroh.computer) (QUIC + TLS 1.3). Multiple routes stay warm in parallel so switching lines or recovering from dropouts never interrupts clipboard sync or active streams.
+
+---
+
+## Features
+
+| Capability | Details |
+| --- | --- |
+| **Clipboard History** | Local SQLite store for text (up to 1 MiB) and images (up to 20 MiB / 16 MP), with instant search, rich preview, pinning, pause timer, and password-manager ignore list. |
+| **Real-Time Sync** | One-time pairing code links two machines; newly copied text and images sync automatically over E2E-encrypted QUIC and appear in both histories. |
+| **P2P File Transfer** | Up to **64 GB** per file and **200 files** per batch over a dedicated QUIC connection that never stalls clipboard sync. End-to-end **SHA-256** verification, automatic failover retry, and collision-free naming. |
+| **Moonlight Streaming Relay** | Add a single fixed host (`127.0.0.1`) in Moonlight and switch routes live from the menu bar. Dedicated datagram channel with congestion-control bypass, **DSCP AF41** video marking, automatic large-packet fragmentation/reassembly, and strict no-relay policy. |
+| **Native UI + Identical CLI** | macOS menu bar app, Linux StatusNotifier tray icon & app launcher entry, and a consistent CLI on both platforms that works seamlessly over SSH. |
+
+---
+
+## Screenshots
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mac-history-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/mac-history-light.png" />
+  <img src="docs/assets/mac-history-dark.png" width="760" alt="macOS Clipboard History and Image Preview" />
+</picture>
+
+*macOS native clipboard history with instant search, metadata, and full image preview (auto-adapts to Dark / Light mode)*
+
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/linux-tray.png" alt="Linux Tray Menu and Route Switcher" />
+      <br /><sub><b>Linux (Ubuntu)</b> · StatusNotifier tray menu &amp; live route switcher</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/linux-settings.png" alt="Linux GTK4 Settings" />
+      <br /><sub><b>Linux (GTK 4 / libadwaita)</b> · Pairing, sync &amp; Moonlight streaming</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/linux-send.png" alt="Linux File Transfer Window" />
+      <br /><sub><b>Linux</b> · Drag-and-drop P2P file transfer</sub>
+    </td>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mac-settings-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/mac-settings-light.png" />
+        <img src="docs/assets/mac-settings-dark.png" width="290" alt="macOS Settings" />
+      </picture>
+      <br /><sub><b>macOS</b> · Device pairing, routes, streaming &amp; retention settings</sub>
+    </td>
+  </tr>
+</table>
+
+</div>
+
+---
+
+## Installation
+
+Download prebuilt packages directly from **[GitHub Releases](https://github.com/GiggleWang/copyferry/releases)**.
+
+### macOS (Apple Silicon, macOS 14+)
+
+1. Download `copyferry-<version>-macos-arm64.dmg` from Releases.
+2. Open the disk image and drag **`copyferry.app`** into **Applications** before launching (do not launch directly from the disk image or build directory, or login-item registration will point to a temporary path).
+3. Optional: link the bundled CLI helper into your `PATH`:
+   ```sh
+   ln -sf /Applications/copyferry.app/Contents/Helpers/copyferry ~/.local/bin/copyferry
+   ```
+
+> [!NOTE]
+> Release builds are ad-hoc signed and not notarized with Apple. On first launch, allow the app under **System Settings → Privacy & Security**. Grant Local Network, Clipboard, and Downloads permissions when prompted so pairing, sync, and file transfers work smoothly.
+
+### Linux (Ubuntu 24.04+ / Debian, `amd64`)
+
+1. Download `copyferry_<version>_amd64.deb` from Releases.
+2. Install and enable background autostart:
+   ```sh
+   sudo apt install ./copyferry_<version>_amd64.deb
+   copyferry autostart on
+   ```
+   `copyferry` will appear in your application launcher and system tray.
+
+> [!TIP]
+> The tray icon uses StatusNotifier (built into Ubuntu and KDE; plain GNOME requires an AppIndicator extension). Even without a tray icon, background recording, launcher windows, and CLI work in full.
+
+<details>
+<summary>Build from source / CLI-only install / Uninstall</summary>
+
+#### Prerequisites
+- **Rust** 1.91+ (`edition = "2024"`)
+- **macOS**: Xcode / Xcode Command Line Tools
+- **Linux**: `gcc`, GTK 4.12+, libadwaita 1.5+, X11 or Wayland with Xwayland
+
+#### Build & Install from Source
 
 ```sh
-scripts/build-mac.sh         # 生成 dist/copyferry.app
+# macOS: build dist/copyferry.app or create a .dmg
+scripts/build-mac.sh
+scripts/package-dmg.sh
+
+# Linux: build and install to ~/.local without sudo
+# (automatically fetches GTK dev headers into cache on Ubuntu/Debian if missing)
+scripts/install-linux.sh
+
+# Linux: build a .deb package
+scripts/package-deb.sh
 ```
 
-把 `copyferry.app` 拖进「应用程序」再打开。不要直接在 `dist` 里打开，否则登录时启动会指向那里。它没有 Dock 图标，只出现在菜单栏：
-
-- 菜单里有最近 5 条，点一下就放进剪贴板，然后自己粘贴。
-- 「打开剪贴板历史」里直接输入就能搜索，上下键选择，回车复制并关闭，Esc 关闭。鼠标指向一条会显示完整内容，点击则复制并关闭。选中的一条可以置顶，或点两次删除。
-- 可以暂停记录 15 分钟、1 小时或直到手动恢复。
-- 「设置」里可以更改保留多少、忽略哪些应用、是否登录时启动，也可以清空历史。
-
-如果用过 `copyferry autostart on`，软件第一次打开时会停止并取消那个服务，自己接着记录，历史不变。软件运行时命令行照常可用，程序也在 `copyferry.app/Contents/Helpers/copyferry`。
-
-软件意外退出后不会自己重新打开，菜单栏里看不到图标时请手动打开。
-
-与另一台电脑配对时，macOS 会询问是否允许访问本地网络。不允许的话，同一局域网里的直连不可用。
-
-macOS 可能会询问是否允许读取剪贴板。允许后如果仍然每次都问，菜单顶部会有一行，点它可以到系统设置里改为始终允许。软件是临时签名，自己重新编译后系统可能会再问一次。
-
-系统要求：用 rustup 的 Rust 编译时是 macOS 14 或更新版本；用 Homebrew 的 Rust 编译时，只保证能在与编译机器相同或更新的 macOS 上运行。
-
-## Linux 软件
-
-需要 [Rust](https://rustup.rs) 1.91 或更新版本、gcc、GTK 4.12 和 libadwaita 1.5 或更新版本，以及 X11 或带 Xwayland 的 Wayland 桌面。Ubuntu 24.04 起的默认桌面满足后面这些要求。
+#### CLI-only (no GTK dev headers required)
 
 ```sh
-scripts/install-linux.sh     # 编译并安装到 ~/.local，不需要 sudo
-```
-
-在 Ubuntu 和 Debian 上，没有安装 GTK 开发包时，脚本会把它们下载并解压到 `~/.cache/copyferry-build/sysroot`，不改动系统。其他发行版请先安装 `gtk4` 和 `libadwaita` 的开发包。升级时更新代码后再执行一次，历史和设置不变。
-
-装好后服务立即启动，以后登录时自动启动，状态栏里会出现图标。菜单和窗口的用法与 Mac 相同，另外：
-
-- 历史窗口也可以从应用列表打开。它不会因为点到别处而关闭。
-- 「登录时启动」在设置里更改，关掉后正在运行的服务不受影响。
-- 图标需要桌面支持 StatusNotifier。Ubuntu 和 KDE 默认支持，其他 GNOME 桌面要安装 AppIndicator 扩展。没有图标时，记录、应用列表里的窗口和命令行照常可用。
-- 从图标菜单退出后不再记录，直到下次登录，或在历史窗口里点「启动」。
-
-卸载：
-
-```sh
-copyferry autostart off
-rm ~/.local/bin/copyferry ~/.local/bin/copyferry-ui
-rm ~/.local/share/applications/io.github.gigglewang.copyferry.desktop
-rm ~/.local/share/icons/hicolor/scalable/apps/io.github.gigglewang.copyferry.svg
-```
-
-## 两台电脑同步
-
-在两台电脑上都装好以后：
-
-1. 在其中一台的「设置 → 另一台电脑」里点「生成并复制」，或执行 `copyferry pair`。
-2. 把配对码发到另一台，粘贴到同一个地方，或执行 `copyferry pair -` 后粘贴。
-
-配对码 10 分钟内有效，只能用一次。它相当于一把钥匙，不要发给别人。
-
-之后在一台上复制，在另一台上就能粘贴，两边的历史里都有。只同步配对以后新复制的内容。暂停记录期间不发送也不接收，标记为密码的内容和被忽略的应用也不会同步。
-
-| 线路 | 说明 |
-|---|---|
-| 自动（默认） | 选延迟最低的，断了就换 |
-| 直连 | 通过网卡直接连接，不在同一个网络时打洞。设计上绕过 Clash 等软件的虚拟网卡，还没有在打开 TUN 时实测 |
-| Tailscale | 两台都登录了 Tailscale 时可用 |
-| 地址 | homescale 等其他网络的地址，会自动发现，也可以手动填写 |
-
-指定的线路不通时先用别的，恢复后切回。都不通时经过公共服务器中转，内容仍然是加密的，服务器看不到。
-
-公共服务器由 [iroh](https://www.iroh.computer) 项目提供，用于两台电脑首次找到对方和中转。它能看到两边的公网地址、公钥和连接时间。可以在设置里关闭或换成自己的。
-
-没有配对时不开放任何端口，也不连接公共服务器。生成配对码后开放 10 分钟，等待另一台连接。取消配对后，当时不在线的另一台只会显示「未连接」，需要在那台上也取消配对。
-
-直连还会请求路由器临时开放端口（UPnP 或 NAT-PMP），路由器不支持时没有影响。
-
-通道使用 UDP 47651（直连）和 47650（Tailscale 等虚拟网络），被占用时换成随机端口。两边会同时发起连接，所以防火墙通常不用改。一直只能中转时，可以在其中一台放行这两个端口。
-
-## 发送文件
-
-配对以后，菜单里会有「发送文件…」：
-
-- Mac 上直接选择文件，可以选多个。
-- Linux 上打开一个小窗口，把文件拖进去，或点「选择文件…」。
-- 命令行：`copyferry send 报告.pdf 照片.zip`，按 Ctrl+C 取消。
-
-对方不需要确认，文件直接存进它的「下载」文件夹，同名时自动编号，不会覆盖。两边的菜单都显示进度，都可以取消，结束后有系统通知。Mac 上点击「收到…」的通知会在访达里显示文件。
-
-- 单个文件最大 64 GB，一次最多 200 个，按顺序逐个发送。暂不支持文件夹，请先压缩。
-- 每个文件收完后核对 SHA-256，完整时才会出现在「下载」里。中途断线会自动换线路从头重发，10 秒内连不上则放弃。
-- 传文件时剪贴板照常同步。关闭「同步剪贴板」不影响发送文件。
-- 直连不通时文件也会经过公共服务器中转，速度可能很慢。
-- Mac 第一次接收文件时，系统会询问是否允许访问「下载」文件夹，不允许就收不到。用命令行发送「桌面」「文稿」里的文件时也可能询问。重新编译安装后可能会再问一次。
-
-两台电脑都要是支持发送文件的版本。
-
-## 串流
-
-Moonlight 可以通过 copyferry 连接另一台电脑上的 Sunshine（或基于它的 Hermes 等），线路由 copyferry 选择，Moonlight 里只需要一个主机：
-
-1. 在 Linux 上打开「设置 → 另一台电脑 → 允许串流」，或执行 `copyferry stream on`。默认关闭。
-2. 在 Mac 的 Moonlight 里添加主机 `127.0.0.1`，按提示完成 Moonlight 自己的配对。
-3. 建议在 Moonlight 的设置里关闭「自动查找本地网络上的电脑」，并删除指向同一台电脑的其他主机。否则 Moonlight 可能绕过 copyferry 自己连接。
-
-在菜单的「线路」里可以随时换线路，正在进行的串流会接着走，不用重新连接。当前线路断开时，几秒内换到其他线路。走哪条由 Moonlight 所在的电脑决定。
-
-- 只有中继可用时不能串流，菜单里会说明。
-- Mac 上的端口只对这台电脑自己开放，只在对方允许串流时打开。端口被别的程序占用时，菜单会说明是哪一个。
-- 只能访问串流用的端口，不能访问 Sunshine 的管理页面。
-- 关闭「同步剪贴板」不影响串流。
-
-## 只安装命令行
-
-不想要界面时可以只装它，不需要 GTK 开发包。Linux 上状态栏图标是服务的一部分，仍会出现，但打不开窗口。
-
-```sh
-cargo build --release
+cargo build --release --locked -p copyferry
 install -d ~/.local/bin
-install target/release/copyferry ~/.local/bin/
+install -m 755 target/release/copyferry ~/.local/bin/
+copyferry autostart on
 ```
 
-## 启动
+#### Uninstall
 
-```sh
-copyferry autostart on       # 立即启动，以后登录时自动启动
-copyferry autostart off      # 停止并取消自动启动
-copyferry autostart status
+- **Linux (`.deb`)**: `copyferry autostart off && sudo apt remove copyferry`
+- **Linux (script install)**:
+  ```sh
+  copyferry autostart off
+  rm -f ~/.local/bin/copyferry ~/.local/bin/copyferry-ui
+  rm -f ~/.local/share/applications/io.github.gigglewang.copyferry.desktop
+  rm -f ~/.local/share/icons/hicolor/scalable/apps/io.github.gigglewang.copyferry.svg
+  ```
+- **macOS**: Quit `copyferry` from the menu bar and move `/Applications/copyferry.app` to Trash.
+- **Remove all stored history & config**: Delete the data directory (`~/Library/Application Support/copyferry` on macOS, `~/.local/share/copyferry` on Linux).
+
+</details>
+
+---
+
+## Quick Start
+
+### 1. Pair Two Computers
+
+1. On one machine, open **Settings → Another Computer → Generate & Copy** (or run `copyferry pair`).
+2. Paste the one-time code into the same panel on the second machine (or run `copyferry pair -` and paste).
+
+Codes expire after **10 minutes** and can only be used once. Once paired, copying text or images on either computer makes them immediately available on the other.
+
+> [!WARNING]
+> Treat the pairing code like a secret key. When unpaired, copyferry opens no network ports and never contacts public servers.
+
+### 2. Send Files
+
+- **GUI**: Click **Send Files…** in the tray/menu bar (file picker on macOS; drag-and-drop window or picker on Linux).
+- **CLI**:
+  ```sh
+  copyferry send report.pdf photos.zip   # Press Ctrl+C anytime to cancel
+  ```
+
+Files land directly in the peer's **Downloads** folder with automatic collision numbering, live progress and cancellation on both ends, SHA-256 verification, and native completion notifications (clicking the macOS notification reveals the file in Finder).
+
+### 3. Stream Desktop with Moonlight
+
+1. On **Linux**, enable **Settings → Another Computer → Allow Streaming**, or run:
+   ```sh
+   copyferry stream on
+   ```
+2. On **macOS**, open Moonlight, add **`127.0.0.1`** as a host, and pair with Sunshine/Hermes as usual.
+3. Recommended: disable *Find PCs on local network automatically* in Moonlight and remove duplicate host entries so Moonlight always routes through copyferry.
+
+Switch routes anytime from the macOS menu bar without dropping the active stream.
+
+---
+
+## Architecture & Networking
+
+```mermaid
+flowchart LR
+  subgraph Mac["macOS (Swift / AppKit)"]
+    MUI["Menu Bar & History Window"]
+    ML["Moonlight (127.0.0.1)"]
+    MC["copyferry-core + copyferry-net"]
+    MUI --> MC
+    ML <-->|"TCP/UDP 47984-48010"| MC
+  end
+
+  subgraph Net["iroh QUIC (TLS 1.3 E2E Encrypted)"]
+    D["Direct · Physical NIC UDP 47651 (Bypass Proxy TUN / NAT Punching)"]
+    T["Tunnel · Tailscale / Custom IP UDP 47650"]
+    R["Public Relay · Clipboard & Files Fallback Only (Never Streaming)"]
+  end
+
+  subgraph Linux["Linux (GTK 4 + Daemon)"]
+    LC["copyferry daemon"]
+    LUI["GTK 4 Windows & Tray Icon"]
+    SH["Sunshine / Hermes (127.0.0.1)"]
+    LUI --> LC
+    LC <-->|"Streaming Ports Only"| SH
+  end
+
+  MC <--> D <--> LC
+  MC <--> T <--> LC
+  MC <-.-> R <-.-> LC
 ```
 
-Linux 上加 `--keep-running` 时只改变下次登录是否启动。也可以用 `copyferry daemon` 在当前终端里运行，按 Ctrl+C 停止。
+### Route Selection
 
-升级时替换程序文件，再执行一次 `copyferry autostart on`。Mac 软件运行时，登录时启动在它的设置里更改。
+| Route | Transport | Clipboard & Files | Moonlight Streaming | Notes |
+| --- | --- | :---: | :---: | --- |
+| **Auto (default)** | Lowest-RTT direct/tunnel | ✓ | ✓ | Fails over in ~3 s on timeout; hysteresis prevents flapping. |
+| **Direct** | Bound physical NIC UDP `47651` | ✓ | ✓ | LAN direct or cross-network UDP hole punching (UPnP / NAT-PMP), designed to bypass Clash/proxy TUNs. |
+| **Tailscale** | Bound tunnel NIC UDP `47650` | ✓ | ✓ | Auto-discovers peer Tailscale addresses and keeps a warm session. |
+| **Custom Address** | Other tunnel / static IP | ✓ | ✓ | Auto-discovers active tunnel interfaces or accepts manual addresses. |
+| **Public Relay** | iroh Relay (configurable / disableable) | ✓ | ✗ | Assists initial peer discovery & NAT traversal; E2E encrypted fallback when no direct path works. |
 
-## 使用
+> [!NOTE]
+> Streaming proxy ports bind strictly to `127.0.0.1` on macOS and open only when the Linux peer explicitly allows streaming. Sunshine/Hermes web admin ports are never exposed.
 
-| 命令 | 作用 |
-|---|---|
-| `copyferry list [-n 20] [--json]` | 列出历史，置顶的在最前 |
-| `copyferry search 文字 [-n 20] [--json]` | 搜索，不区分大小写 |
-| `copyferry copy 编号` | 重新放进剪贴板，然后自己粘贴 |
-| `copyferry show 编号` | 输出完整内容。图片需要重定向：`copyferry show 12 > 图片.png` |
-| `copyferry pin 编号`、`unpin 编号` | 置顶或取消置顶 |
-| `copyferry delete 编号` | 删除一条 |
-| `copyferry clear [--all] [--yes]` | 清空历史。加 `--all` 时连置顶的和损坏后保留的旧文件也清空 |
-| `copyferry pause [15m\|1h]`、`resume` | 暂停或恢复记录。不写时长则一直暂停 |
-| `copyferry status` | 查看运行状态、对方和线路 |
-| `copyferry pair [配对码]` | 生成配对码，或与生成它的电脑配对 |
-| `copyferry unpair` | 取消配对 |
-| `copyferry send 文件…` | 把文件发送到另一台电脑的「下载」文件夹 |
-| `copyferry line [auto\|direct\|tailscale\|地址]` | 查看或选择线路 |
-| `copyferry stream [on\|off]` | 查看能否串流。在 Linux 上允许或不允许 |
+### Repository Layout
 
-## 会记录什么
+```text
+copyferry/
+├── crates/
+│   ├── core/        # Clipboard I/O, SQLite history store, content rules, local IPC
+│   ├── net/         # iroh QUIC multi-path channel, pairing, sync, file transfer, streaming relay
+│   ├── view/        # Shared status & wording view-models for CLI and Linux GUI
+│   ├── cli/         # `copyferry` CLI, Linux background daemon, tray icon, autostart
+│   ├── ui-gtk/      # `copyferry-ui` native GTK 4 / libadwaita windows for Linux
+│   └── ffi/         # C FFI bridge for Swift
+├── mac/             # SwiftPM project for macOS (AppKit/SwiftUI menu bar app & tests)
+├── vendor/          # Patched noq-proto / noq-udp for low-latency video streaming & reordering
+├── packaging/       # Linux .desktop file & scalable SVG icon
+├── scripts/         # Build, install, headless desktop test, and .dmg / .deb packaging scripts
+└── docs/            # Design specifications, implementation plans & README assets
+```
 
-- 文字，最大 1 MiB。
-- 图片，最大 20 MiB、单边 8192 像素、总计 1600 万像素。
-- 不记录复制的文件（要传文件请用「发送文件…」），也不记录被系统标记为密码或临时内容的数据。
-- Mac 上还会忽略「密码」、1Password、Bitwarden 和 KeePassXC。判断依据是复制时位于最前面的应用，偶尔可能不准。
+For full architectural rationale and benchmarks, see the **[Design Document](docs/superpowers/specs/2026-12-29-copyferry-design.md)** (Chinese).
 
-**历史没有加密。** 数据只有当前用户能读取，但没有主动标记为敏感的密码会以明文保存。配对以后，它们也会出现在另一台电脑的历史里。
+---
 
-## 数据和设置
+## CLI Reference
 
-| 系统 | 位置 |
-|---|---|
-| Mac | `~/Library/Application Support/copyferry` |
-| Linux | `~/.local/share/copyferry` |
+The CLI is identical on macOS and Linux:
 
-设置写在该目录的 `config.toml` 里，没有这个文件时使用默认值。修改后需要重启服务。设置窗口改的也是这个文件，立即生效。
+| Command | Description |
+| --- | --- |
+| `copyferry list [-n 20] [--json]` | List clipboard history (pinned items first) |
+| `copyferry search <query> [-n 20] [--json]` | Case-insensitive history search |
+| `copyferry copy <id>` | Put a history item back into the system clipboard |
+| `copyferry show <id>` | Print raw entry content (redirect images: `copyferry show 12 > img.png`) |
+| `copyferry pin <id>` / `unpin <id>` | Pin or unpin an item (pinned items never expire) |
+| `copyferry delete <id>` | Delete a single history entry |
+| `copyferry clear [--all] [--yes]` | Clear history (`--all` includes pinned items and damaged backups) |
+| `copyferry pause [15m\|1h]` / `resume` | Pause or resume recording and sync |
+| `copyferry status` | Show daemon status, history usage, paired peer, and active route |
+| `copyferry pair [code]` / `unpair` | Generate or enter a pairing code / unpair |
+| `copyferry send <file>...` | Send one or more files to the peer's Downloads folder |
+| `copyferry line [auto\|direct\|tailscale\|addr]` | Inspect or select the active route |
+| `copyferry stream [on\|off]` | Check streaming readiness (toggle host consent on Linux) |
+| `copyferry autostart <on\|off\|status>` | Manage login autostart (`--keep-running` supported on Linux) |
+| `copyferry daemon` | Run the background service in the foreground |
+
+---
+
+## Configuration & Privacy
+
+### Content Rules & Security Boundaries
+
+- **Recorded types**: Plain text (≤ 1 MiB) and images (stored as PNG, ≤ 20 MiB, ≤ 8192 px per side, ≤ 16 MP total).
+- **Automatically skipped**: Copied file objects, OS-flagged concealed/transient items, and ignored apps on macOS (Apple Passwords, 1Password, Bitwarden, KeePassXC by default).
+- **At-rest storage**: History is stored in user-private directories (`0700`/`0600`) **without at-rest encryption**. Secrets not flagged as sensitive by the source app may be stored in plaintext and synced to the paired device.
+- **Device identity**: `device.key` holds this machine's private key—never copy it to another computer.
+
+### Data Directory & `config.toml`
+
+| Platform | Path |
+| --- | --- |
+| **macOS** | `~/Library/Application Support/copyferry` |
+| **Linux** | `~/.local/share/copyferry` |
+
+Changes made in the Settings UI take effect immediately; manual edits to `config.toml` apply after restarting the service.
+
+<details>
+<summary>View default <code>config.toml</code></summary>
 
 ```toml
-retention_days = 7      # 保留天数
-max_entries = 500       # 最多条数
-max_image_mb = 500      # 图片总大小上限
-# 复制时忽略的应用，仅 Mac 有效。写了这一项就不再使用默认名单，所以请在下面这份默认名单上增减
+retention_days = 7      # Days to keep unpinned history
+max_entries = 500       # Maximum unpinned entries
+max_image_mb = 500      # Total image storage cap (MB)
+
+# Ignored app bundle IDs (macOS only; setting this overrides the default list)
 ignored_apps = [
     "com.apple.Passwords",
     "com.1password.1password",
@@ -189,33 +327,45 @@ ignored_apps = [
 ]
 
 [sync]
-line = "auto"             # auto、direct、tailscale 或一个地址
-addresses = []            # 对方的其他地址，通常不需要
-public_server = "default" # default、off 或 https:// 开头的地址
-on = true                 # 同步的总开关
+line = "auto"             # auto | direct | tailscale | <IP/address>
+addresses = []            # Optional manual peer addresses
+public_server = "default" # default | off | https://...
+on = true                 # Master clipboard sync toggle
 text = true
 images = true
-stream = false            # 允许另一台电脑上的 Moonlight 连接这台的 Sunshine
+stream = false            # Allow peer's Moonlight to connect to local Sunshine/Hermes
 ```
 
-`[peer]` 是已配对的电脑，由程序填写。这台电脑的密钥在同一目录的 `device.key` 里，不要复制到别的电脑。
+</details>
 
-置顶的内容不会过期，也不计入上限。过期清理在服务启动或系统时间大幅变动 10 分钟后才开始，避免时间不准时误删。
+---
 
-数据库损坏时会自动新建，原来的数据保留在同一目录的 `history.damaged-*` 和 `images.damaged-*` 中，`copyferry status` 会提示。确认不再需要后，用 `copyferry clear --all` 连同全部历史一起删除。
+## Development
 
-删除全部数据：先执行 `copyferry autostart off`，或退出 Mac 软件，再删除上面的目录。
-
-## 开发
+All automated tests run against a mock clipboard and loopback networking—they never touch your real clipboard.
 
 ```sh
-cargo test --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-scripts/mac.sh test                                # Mac 界面的逻辑，使用模拟剪贴板
-scripts/linux.sh test --workspace --all-features   # 在 Linux 机器上运行
-scripts/linux-desktop.sh                           # 在 Linux 机器上一个看不见的桌面里操作界面，截图在 target/desktop
+# Rust formatting, lint & tests
+cargo fmt --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+
+# macOS Swift unit tests
+scripts/mac.sh test
+
+# Linux full workspace tests (including GTK 4 crate)
+cargo test --locked --workspace --all-features
+
+# Package installers locally
+scripts/package-dmg.sh    # -> dist/copyferry-<ver>-macos-<arch>.dmg
+scripts/package-deb.sh    # -> dist/copyferry_<ver>_<arch>.deb
 ```
 
-自动测试使用独立的剪贴板，不会读写真实的剪贴板内容，网络测试只在本机内进行。
+### CI & Releases (GitHub Actions)
 
-`scripts/mac.sh fake` 编译使用模拟数据的软件，最后一行是所在目录。那里的 `Copyferry --render 目录` 把每个窗口画成图片并检查按键，`Copyferry --measure` 测量内存和打开时间，窗口都在屏幕之外。
+- Every push to `main` and pull request runs [CI](.github/workflows/ci.yml) (Linux + macOS lint & tests) and pre-builds installer artifacts via [Release](.github/workflows/release.yml).
+- Pushing a `v*` tag automatically builds `.dmg`, `.deb`, and `SHA256SUMS.txt` and publishes a GitHub Release:
+  ```sh
+  git tag -a v0.2.0 -m "copyferry v0.2.0"
+  git push origin v0.2.0
+  ```
