@@ -26,7 +26,7 @@ use crate::clips::{self, Copy, Desk};
 use crate::code::{Code, Secret};
 use crate::files::{Files, Road, Roads};
 use crate::ground::{self, Ground, Reach, Surroundings, label};
-use crate::session::{self, Beat, Failure, Gate, Offer, Pulse, Session, end};
+use crate::session::{self, Beat, Failure, Gate, Meeting, Offer, Pulse, Session, Waits, end};
 use crate::stream::{self, Streams, Way, Ways};
 use crate::wire::{self, About, Message, close};
 use crate::{Options, lock, store};
@@ -50,8 +50,10 @@ const GOODBYE: Duration = Duration::from_millis(800);
 pub struct Pace {
     /// How often a quiet line is checked.
     pub ping: Duration,
-    /// How long the other side may take to answer.
+    /// How long the other side may take to answer. Then another line is used.
     pub patience: Duration,
+    /// How long a line that does not answer is kept in case it comes back.
+    pub silence: Duration,
     /// Milliseconds between attempts to connect. The last one repeats.
     pub retries: &'static [u64],
     /// How long the wished line may be missing before that is mentioned.
@@ -67,6 +69,7 @@ impl Default for Pace {
         Self {
             ping: Duration::from_secs(5),
             patience: Duration::from_secs(3),
+            silence: Duration::from_secs(30),
             retries: &[1000, 2000, 5000, 10_000, 30_000],
             wish: Duration::from_secs(5),
             look: Duration::from_secs(60),
@@ -121,8 +124,20 @@ struct Live {
     run: u64,
     replies: mpsc::Sender<Message>,
     pulse: Pulse,
+    /// The other side does not answer now. It is not used while there is
+    /// another one, and goes on at once when the network comes back.
+    quiet: bool,
     /// What files on the same ground had brought when we last looked.
     heard: u64,
+}
+
+impl Live {
+    fn meeting(&self) -> Meeting {
+        Meeting {
+            id: self.id,
+            run: self.run,
+        }
+    }
 }
 
 /// Entering a code of the other computer.
@@ -573,27 +588,47 @@ impl Hub {
         let now = Instant::now();
         let mut wake = self.looked + self.pace.look;
 
-        let mut lost = vec![];
-        let ping = if self.streams.is_running() {
-            self.pace.ping.min(self.pace.stream)
-        } else {
-            self.pace.ping
+        let (mut lost, mut fell_silent) = (vec![], vec![]);
+        // The picture may have stopped only because the line is quiet.
+        let again = self.pace.ping.min(self.pace.stream);
+        let waits = Waits {
+            ping: if self.streams.is_running() {
+                again
+            } else {
+                self.pace.ping
+            },
+            patience: self.pace.patience,
+            again,
+            silence: self.pace.silence,
         };
         for l in &mut self.live {
             let heard = self.files.heard(&l.ground) + self.streams.heard(&l.ground);
             if heard > std::mem::replace(&mut l.heard, heard) {
-                l.pulse.heard(now);
+                l.pulse.line_works(now);
             }
-            match l.pulse.check(now, ping, self.pace.patience) {
+            let mut beat = l.pulse.check(now, waits);
+            if beat == Beat::Ask {
+                if l.replies.try_send(Message::Ping).is_err() {
+                    lost.push(l.id);
+                }
+                beat = l.pulse.check(now, waits);
+            }
+            match beat {
                 Beat::Dead => lost.push(l.id),
                 Beat::Later(at) => wake = wake.min(at),
-                Beat::Ask => {
-                    if l.replies.try_send(Message::Ping).is_err() {
-                        lost.push(l.id);
-                    }
-                    wake = wake.min(now + self.pace.patience);
+                Beat::Ask => wake = now,
+            }
+            let quiet = l.pulse.is_quiet(now, waits.patience);
+            if quiet != std::mem::replace(&mut l.quiet, quiet) {
+                // What is shown and used changes.
+                wake = now;
+                if quiet {
+                    fell_silent.push(l.ground.clone());
                 }
             }
+        }
+        for ground in fell_silent {
+            self.dial_soon(&ground);
         }
         for id in lost {
             self.drop_session(id, close::SILENT);
@@ -602,7 +637,10 @@ impl Hub {
 
         for i in 0..self.posts.len() {
             let post = &self.posts[i];
-            let connected = self.live.iter().any(|l| l.ground == post.ground);
+            let connected = self
+                .live
+                .iter()
+                .any(|l| l.ground == post.ground && !l.quiet);
             if post.dialling || connected || self.joining.is_some() || self.peer.is_none() {
                 continue;
             }
@@ -700,7 +738,7 @@ impl Hub {
         let ours = self.peer.as_ref().and_then(id_of) == Some(id);
         match failure {
             Failure::Lost => {}
-            Failure::Refused if ours && self.live.is_empty() => {
+            Failure::Refused if ours && self.live.iter().all(|l| l.quiet) => {
                 self.turned_away = Some("对方没有与这台电脑配对，请重新配对".into());
             }
             Failure::Refused => {}
@@ -821,6 +859,7 @@ impl Hub {
             run: s.about.run,
             replies,
             pulse: Pulse::new(Instant::now()),
+            quiet: false,
             heard: 0,
         }
     }
@@ -830,6 +869,7 @@ impl Hub {
             return;
         };
         l.pulse.heard(Instant::now());
+        l.quiet = false;
         match message {
             Message::Ping => {
                 // It asks without listening.
@@ -860,7 +900,11 @@ impl Hub {
             return;
         };
         let gone = self.live.remove(at);
-        if let Some(post) = self.posts.iter_mut().find(|p| p.ground == gone.ground) {
+        self.dial_soon(&gone.ground);
+    }
+
+    fn dial_soon(&mut self, ground: &Ground) {
+        if let Some(post) = self.posts.iter_mut().find(|p| p.ground == *ground) {
             post.attempts = 0;
             post.next = Instant::now();
         }
@@ -1054,9 +1098,20 @@ impl Hub {
         Some((post.endpoint.clone(), to))
     }
 
-    /// Lets streams take the lines that do not need a public server.
+    /// The session of each ground that counts: the newest that answers, or
+    /// just the newest.
+    fn heads(&self) -> impl Iterator<Item = &Live> {
+        let before = |l: &Live, o: &Live| (l.quiet, o.id) < (o.quiet, l.id);
+        self.live.iter().filter(move |l| {
+            let mut others = self.live.iter().filter(|o| o.ground == l.ground);
+            others.all(|o| o.id == l.id || before(l, o))
+        })
+    }
+
+    /// Lets streams take the lines that do not need a public server. Also the
+    /// quiet ones, so that nothing has to begin anew when they come back.
     fn show_ways(&self) {
-        let direct = || self.live.iter().filter(|l| !is_relayed(&l.conn));
+        let direct = || self.heads().filter(|l| !is_relayed(&l.conn));
         let way = |l: &Live| {
             let (endpoint, mut to) = self.beside(l)?;
             to.addrs.retain(|a| matches!(a, TransportAddr::Ip(_)));
@@ -1064,12 +1119,17 @@ impl Hub {
                 ground: l.ground.clone(),
                 endpoint,
                 to,
+                meeting: l.meeting(),
             })
         };
-        let best = direct().find(|l| Some(l.id) == self.active);
+        // While all are quiet, the one from before.
+        let best = match self.active {
+            Some(id) => direct().find(|l| l.id == id).map(|l| l.ground.clone()),
+            None => self.streams.ways.borrow().best.clone(),
+        };
         let ways = Ways {
             all: direct().filter_map(way).collect(),
-            best: best.map(|l| l.ground.clone()),
+            best,
             relayed: !self.live.is_empty() && direct().next().is_none(),
         };
         self.streams.ways.send_if_modified(|shown| {
@@ -1081,7 +1141,8 @@ impl Hub {
         });
     }
 
-    /// Lets files take the line in use.
+    /// Lets files take the line in use. They leave a quiet one if there is
+    /// another.
     fn show_roads(&self) {
         let active = self.live.iter().find(|l| Some(l.id) == self.active);
         let best = active.and_then(|l| {
@@ -1092,7 +1153,9 @@ impl Hub {
                 to,
             })
         });
-        let open = self.live.iter().map(|l| l.ground.clone()).collect();
+        let all_quiet = self.live.iter().all(|l| l.quiet);
+        let open = self.heads().filter(|l| all_quiet || !l.quiet);
+        let open = open.map(|l| (l.ground.clone(), l.meeting())).collect();
         let roads = Roads { best, open };
         self.files.roads.send_if_modified(|shown| {
             let differs = roads.differs(shown);
@@ -1131,7 +1194,7 @@ impl Hub {
     fn forward(&mut self, now: Instant) -> Option<Instant> {
         let o = self.outgoing.as_mut()?;
         let on_its_way = o.on.as_ref().map(|(on, _)| *on);
-        let gone = |id| self.live.iter().all(|l| l.id != id);
+        let gone = |id| self.live.iter().all(|l| l.id != id || l.quiet);
         if on_its_way.is_some_and(gone) {
             o.on = None;
         }
@@ -1175,7 +1238,7 @@ impl Hub {
         let now = Instant::now();
         // The newest session of each line.
         let mut lines: HashMap<Line, (u64, Candidate)> = HashMap::new();
-        for l in &self.live {
+        for l in self.live.iter().filter(|l| !l.quiet) {
             let (relayed, rtt) = quality(&l.conn);
             let line = l.line.clone();
             let candidate = Candidate { line, relayed, rtt };

@@ -15,12 +15,12 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     ALPN, BATCH, Connections, Flow, HEADER, IDLE, MAX_FLOWS, NOBODY, PACKET, Streams, TCP, TICK,
-    UDP, VIDEO, Way, close_all, enlarge, join, receive,
+    UDP, VIDEO, Way, Ways, close_all, enlarge, join, receive,
 };
 use crate::ground::{self, Ground};
 use crate::hub::is_relayed;
 use crate::lock;
-use crate::session::end;
+use crate::session::{end, outlived};
 use crate::steady::Switch;
 use crate::wire::close;
 
@@ -316,6 +316,7 @@ impl Streams {
             conn.ok()?.await.ok()
         };
         let conn = timeout(DIAL, conn).await.ok().flatten();
+        let ground = way.ground.clone();
         let stays = {
             let mut connections = lock(&self.guest.connections);
             lock(&self.guest.dialling).retain(|g| *g != way.ground);
@@ -332,7 +333,17 @@ impl Streams {
         if let Some(conn) = stays {
             self.wake.notify_one();
             let since = Instant::now();
-            receive(&conn, |flow, packet| self.bring_home(flow, &packet)).await;
+            let packets = receive(&conn, |flow, packet| self.bring_home(flow, &packet));
+            let meeting = |ways: &Ways| {
+                let way = ways.all.iter().find(|w| w.ground == ground);
+                way.map(|w| w.meeting)
+            };
+            tokio::select! {
+                () = packets => {}
+                () = outlived(&conn, self.ways.subscribe(), meeting) => {
+                    end(&conn, close::SILENT, b"");
+                }
+            }
             // Find another one soon, unless we are turned away.
             if since.elapsed() > TICK {
                 self.wake.notify_one();

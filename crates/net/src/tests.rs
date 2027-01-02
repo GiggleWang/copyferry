@@ -127,6 +127,7 @@ fn quick() -> Pace {
     Pace {
         ping: Duration::from_millis(200),
         patience: Duration::from_secs(1),
+        silence: Duration::from_secs(6),
         retries: &[50, 100, 200],
         wish: Duration::from_millis(300),
         look: Duration::from_secs(1),
@@ -1541,6 +1542,16 @@ fn over_a_road(
     queue: Duration,
     others: &[usize],
 ) -> (Computer, Computer, Arc<AtomicBool>) {
+    over_roads(&[1], speed, queue, others)
+}
+
+/// The same with a road on each of these networks. One switch is for all.
+fn over_roads(
+    roads: &[usize],
+    speed: f64,
+    queue: Duration,
+    others: &[usize],
+) -> (Computer, Computer, Arc<AtomicBool>) {
     // One side has only IPv6 and the other only IPv4, so there is no way
     // around the road.
     let networks = Networks::default();
@@ -1548,42 +1559,89 @@ fn over_a_road(
     let mut b = Computer::new("b", &networks, others);
     let v6 = |port| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
     let v4 = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let (at_a, at_b) = (v6(free_port()), v4(free_port()));
     a.stop();
     b.stop();
-    for (c, at) in [(&a, at_a), (&b, at_b)] {
-        let mut grounds = c.place.grounds.lock().unwrap();
-        grounds.push((1, Ground::Tunnel(at)));
-    }
-    let near_b = UdpSocket::bind(v4(0)).unwrap();
-    let near_a = UdpSocket::bind(v6(0)).unwrap();
-    let door = near_b.local_addr().unwrap();
-    networks.lock().unwrap().insert(door.port(), 1);
-    let a_is = Arc::new(Mutex::new(Some(at_a)));
-    let b_is = Arc::new(Mutex::new(None));
     let cut = Arc::new(AtomicBool::new(false));
-    let copy = |s: &UdpSocket| s.try_clone().unwrap();
-    let (from, out) = (copy(&near_b), copy(&near_a));
-    slow_road(
-        from,
-        out,
-        a_is.clone(),
-        b_is.clone(),
-        speed,
-        queue,
-        cut.clone(),
-    );
-    slow_road(near_a, near_b, b_is, a_is, speed, queue, cut.clone());
+    let mut doors = vec![];
+    for network in roads {
+        let (at_a, at_b) = (v6(free_port()), v4(free_port()));
+        for (c, at) in [(&a, at_a), (&b, at_b)] {
+            let mut grounds = c.place.grounds.lock().unwrap();
+            grounds.push((*network, Ground::Tunnel(at)));
+        }
+        let near_b = UdpSocket::bind(v4(0)).unwrap();
+        let near_a = UdpSocket::bind(v6(0)).unwrap();
+        let door = near_b.local_addr().unwrap();
+        networks.lock().unwrap().insert(door.port(), *network);
+        doors.push(door);
+        let a_is = Arc::new(Mutex::new(Some(at_a)));
+        let b_is = Arc::new(Mutex::new(None));
+        let copy = |s: &UdpSocket| s.try_clone().unwrap();
+        let (from, out) = (copy(&near_b), copy(&near_a));
+        let (to, back) = (a_is.clone(), b_is.clone());
+        slow_road(from, out, to, back, speed, queue, cut.clone());
+        slow_road(near_a, near_b, b_is, a_is, speed, queue, cut.clone());
+    }
     a.start();
     b.start();
     let mut code = Code::parse(&a.code()).unwrap();
-    code.addresses = vec![door];
+    code.addresses = doors.clone();
     let reply = b.pair(&code.to_text());
     assert!(reply == Reply::Done, "{}", explain(&reply));
     // The other side tells only its own address, which does not lead there.
-    b.configure(|s| s.addresses = vec![door.to_string()]);
+    b.configure(|s| s.addresses = doors.iter().map(ToString::to_string).collect());
     until("connected", || a.connected() && b.connected());
     (a, b, cut)
+}
+
+#[test]
+fn what_is_copied_during_the_silence_arrives_once() {
+    let (a, b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[2]);
+    until("both lines work", || a.lines().len() == 2);
+    let road = a.lines().into_iter().find(|l| *l != line(&b, 2)).unwrap();
+    a.configure(|s| s.line = road.clone());
+    until("the road is used", || a.uses(&road));
+    cut.store(true, Ordering::Relaxed);
+    a.copy_text("over the other line");
+    until("it arrives", || {
+        b.received() == [text("over the other line")]
+    });
+    b.place.leave(2);
+    b.net_looks_around();
+    until("both notice", || !a.connected() && !b.connected());
+    a.copy_text("later");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(b.received().len(), 1);
+    cut.store(false, Ordering::Relaxed);
+    until("it arrives too", || b.received().len() == 2);
+    settle();
+    assert_eq!(b.received().len(), 2);
+    assert_eq!(b.latest(), "later");
+}
+
+#[test]
+fn a_file_goes_on_after_the_silence() {
+    let (a, mut b, cut) = over_a_road(1_000_000.0, Duration::from_millis(100), &[]);
+    let content = noise(4_000_000);
+    let silence = |b: &mut Computer, restarts: bool| {
+        let moves = |t: &Transfer| t.state == Moving && t.done > 0;
+        until("on its way", || a.transfers().iter().any(moves));
+        cut.store(true, Ordering::Relaxed);
+        until("it is noticed", || !a.connected());
+        if restarts {
+            b.stop();
+            b.start();
+        }
+        cut.store(false, Ordering::Relaxed);
+        until("connected again", || a.connected() && b.connected());
+    };
+    a.send(&[&a.file("one", &content)]);
+    silence(&mut b, false);
+    until("it arrives", || a.states() == [Done]);
+    a.send(&[&a.file("two", &content)]);
+    silence(&mut b, true);
+    until("it arrives after a restart", || a.states() == [Done, Done]);
+    assert_eq!(b.files(), ["one", "two"]);
 }
 
 #[test]

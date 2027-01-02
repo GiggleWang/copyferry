@@ -325,6 +325,7 @@ fn strangers_cannot_stream() {
 struct Picture {
     /// The longest time without a packet, in milliseconds.
     gap: Arc<AtomicU64>,
+    arrived: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -335,15 +336,17 @@ impl Picture {
         player.exchange(VIDEO, b"start");
         let limit = Duration::from_millis(5);
         player.0.set_read_timeout(Some(limit)).unwrap();
-        let (stop, gap) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (gap, arrived): (Arc<AtomicU64>, Arc<AtomicU64>) = Default::default();
         let thread = std::thread::spawn({
-            let (stop, gap): (_, Arc<AtomicU64>) = (stop.clone(), Arc::clone(&gap));
+            let (stop, gap, arrived) = (stop.clone(), gap.clone(), arrived.clone());
             move || {
                 let mut last = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     let _ = player.0.send(&[7; 1000]);
                     if player.hears().is_some() {
                         last = Instant::now();
+                        arrived.fetch_add(1, Ordering::Relaxed);
                     }
                     gap.fetch_max(last.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }
@@ -351,9 +354,24 @@ impl Picture {
         });
         Self {
             gap,
+            arrived,
             stop,
             thread: Some(thread),
         }
+    }
+
+    /// How long it takes from now until something arrives.
+    #[track_caller]
+    fn is_back(&self, what: &str, limit: u64) {
+        let (start, before) = (Instant::now(), self.arrived.load(Ordering::Relaxed));
+        while self.arrived.load(Ordering::Relaxed) == before {
+            assert!(start.elapsed().as_secs() < 30, "{what}: nothing comes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let time = start.elapsed().as_millis() as u64;
+        println!("{what}: back after {time} ms");
+        assert!(time < limit, "{what}: back after {time} ms");
+        self.gap.store(0, Ordering::Relaxed);
     }
 
     /// Watches a little longer. Then the picture must not have been still for
@@ -424,6 +442,172 @@ fn a_stream_survives_a_line_that_falls_silent() {
     cut.store(false, Ordering::Relaxed);
     until("the wished one comes back", || a.uses(&road));
     picture.went_on("the road is back", 500);
+}
+
+/// A conversation that began before the silence, and ends after it.
+struct Talk(TcpStream);
+
+impl Talk {
+    fn begin(ports: Ports) -> Self {
+        let mut visitor = TcpStream::connect(ports.at(HTTP)).unwrap();
+        visitor.write_all(b"before ").unwrap();
+        settle();
+        Self(visitor)
+    }
+
+    #[track_caller]
+    fn end(mut self) {
+        let limit = Some(Duration::from_secs(8));
+        self.0.set_read_timeout(limit).unwrap();
+        let mut answer = vec![];
+        let result = (self.0.write_all(b"after"))
+            .and_then(|()| self.0.shutdown(Shutdown::Write))
+            .and_then(|()| self.0.read_to_end(&mut answer));
+        assert!(result.is_ok(), "the conversation broke: {result:?}");
+        assert!(answer.ends_with(b"before after"), "{} bytes", answer.len());
+    }
+}
+
+/// Silences the roads for longer than it takes to notice.
+fn interrupt(a: &Computer, b: &Computer, cut: &AtomicBool) {
+    cut.store(true, Ordering::Relaxed);
+    until("both notice", || !a.connected() && !b.connected());
+    std::thread::sleep(Duration::from_secs(3));
+}
+
+#[test]
+fn a_stream_goes_on_at_once_when_the_only_line_comes_back() {
+    let (a, b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[]);
+    let _sunshine = Sunshine::start(b.ports);
+    b.configure(|s| s.stream = true);
+    until("the stream is ready", || answers(a.ports));
+    let picture = Picture::start(a.ports);
+    picture.went_on("before", 300);
+    let talk = Talk::begin(a.ports);
+    interrupt(&a, &b, &cut);
+    cut.store(false, Ordering::Relaxed);
+    picture.is_back("the road", 500);
+    talk.end();
+    until("connected again", || a.connected() && b.connected());
+    picture.went_on("afterwards", 500);
+}
+
+#[test]
+fn a_stream_goes_on_when_all_lines_come_back() {
+    let roads = (20_000_000.0, Duration::from_millis(100));
+    let (a, b, cut) = over_roads(&[1, 2], roads.0, roads.1, &[]);
+    let _sunshine = Sunshine::start(b.ports);
+    b.configure(|s| s.stream = true);
+    until("both lines work", || a.lines().len() == 2);
+    until("the stream is ready", || answers(a.ports));
+    let picture = Picture::start(a.ports);
+    picture.went_on("before", 300);
+    let talk = Talk::begin(a.ports);
+    interrupt(&a, &b, &cut);
+    cut.store(false, Ordering::Relaxed);
+    picture.is_back("two roads", 500);
+    talk.end();
+    until("both lines work again", || a.lines().len() == 2);
+    picture.went_on("afterwards", 500);
+}
+
+/// More is on its way than the connection allows when the road falls silent.
+#[test]
+fn a_heavy_picture_comes_back_soon() {
+    let (a, b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[]);
+    let web = TcpListener::bind(b.ports.at(HTTP)).unwrap();
+    std::thread::spawn(move || {
+        while let Ok((visitor, _)) = web.accept() {
+            std::thread::spawn(move || echo(visitor, HTTP));
+        }
+    });
+    b.configure(|s| s.stream = true);
+    until("the stream is ready", || answers(a.ports));
+    let sunshine = UdpSocket::bind(b.ports.at(VIDEO)).unwrap();
+    let limit = Some(Duration::from_millis(5));
+    sunshine.set_read_timeout(limit).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let camera = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let (mut to, mut word) = (None, [0; 2048]);
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((_, from)) = sunshine.recv_from(&mut word) {
+                    to = Some(from);
+                }
+                // 10 MB in a second.
+                for _ in 0..50 {
+                    let _ = to.map(|to| sunshine.send_to(&[1; 1050], to));
+                }
+            }
+        }
+    });
+    let player = Player::new(a.ports, VIDEO);
+    let begin = Instant::now();
+    while player.hears().is_none() {
+        assert!(begin.elapsed().as_secs() < 10);
+        let _ = player.0.send(b"start");
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let talk = Talk::begin(a.ports);
+    interrupt(&a, &b, &cut);
+    player.0.set_read_timeout(limit).unwrap();
+    while player.hears().is_some() {}
+    cut.store(false, Ordering::Relaxed);
+    let begin = Instant::now();
+    while player.hears().is_none() {
+        // Like Moonlight, which goes on talking.
+        let _ = player.0.send(b"still here");
+        assert!(begin.elapsed().as_secs() < 30);
+    }
+    let time = begin.elapsed();
+    println!("a heavy picture: back after {} ms", time.as_millis());
+    stop.store(true, Ordering::Relaxed);
+    camera.join().unwrap();
+    talk.end();
+    // The connection tries again about every 2 seconds.
+    assert!(time < Duration::from_millis(3500), "{time:?}");
+}
+
+#[test]
+fn a_partner_that_restarts_during_the_silence_is_found() {
+    let (a, mut b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[]);
+    let _sunshine = Sunshine::start(b.ports);
+    b.configure(|s| s.stream = true);
+    until("the stream is ready", || answers(a.ports));
+    let picture = Picture::start(a.ports);
+    picture.went_on("before", 300);
+    cut.store(true, Ordering::Relaxed);
+    until("it is noticed", || !a.connected());
+    // Nobody hears the farewell.
+    b.stop();
+    b.start();
+    cut.store(false, Ordering::Relaxed);
+    picture.is_back("a restarted partner", 3000);
+    until("connected again", || a.connected() && b.connected());
+    picture.went_on("afterwards", 500);
+}
+
+/// The program goes on there, but its connections do not.
+#[test]
+fn a_partner_that_changes_its_network_during_the_silence_is_found() {
+    let (a, b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[]);
+    let _sunshine = Sunshine::start(b.ports);
+    b.configure(|s| s.stream = true);
+    until("the stream is ready", || answers(a.ports));
+    let picture = Picture::start(a.ports);
+    picture.went_on("before", 300);
+    cut.store(true, Ordering::Relaxed);
+    until("it is noticed", || !a.connected());
+    let grounds = std::mem::take(&mut *b.place.grounds.lock().unwrap());
+    b.net_looks_around();
+    settle();
+    *b.place.grounds.lock().unwrap() = grounds;
+    b.net_looks_around();
+    cut.store(false, Ordering::Relaxed);
+    picture.is_back("a partner elsewhere", 6000);
+    until("connected again", || a.connected() && b.connected());
+    picture.went_on("afterwards", 500);
 }
 
 #[test]

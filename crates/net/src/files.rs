@@ -24,7 +24,7 @@ use crate::board::{Arrival, Board, End, Handle, Job};
 use crate::ground::Ground;
 use crate::lock;
 use crate::names;
-use crate::session::end;
+use crate::session::{Meeting, end, outlived};
 use crate::store::{self, CHUNK, DIGEST, Piece, Store};
 use crate::wire::{self, Lines, close};
 
@@ -82,8 +82,8 @@ pub struct Road {
 #[derive(Default)]
 pub struct Roads {
     pub best: Option<Road>,
-    /// All that work.
-    pub open: Vec<Ground>,
+    /// All that work, or all there are if none does.
+    pub open: Vec<(Ground, Meeting)>,
 }
 
 impl Roads {
@@ -212,8 +212,11 @@ impl Files {
                 }
                 Ok(Some((ground, conn))) => {
                     let gone = async {
-                        let mut roads = self.roads.subscribe();
-                        let _ = roads.wait_for(|r| !r.open.contains(&ground)).await;
+                        let meeting = |roads: &Roads| {
+                            let here = roads.open.iter().find(|(g, _)| *g == ground);
+                            here.map(|(_, meeting)| *meeting)
+                        };
+                        outlived(&conn, self.roads.subscribe(), meeting).await;
                         // The stream learns it from the connection.
                         end(&conn, close::SILENT, b"");
                         std::future::pending::<()>().await;

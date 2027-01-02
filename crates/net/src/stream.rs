@@ -27,7 +27,7 @@ use tokio::sync::{Notify, watch};
 use crate::ground::Ground;
 use crate::hub::is_relayed;
 use crate::lock;
-use crate::session::end;
+use crate::session::{Meeting, end};
 use crate::wire::close;
 
 pub const ALPN: &[u8] = b"copyferry-stream/1";
@@ -96,6 +96,7 @@ pub struct Way {
     pub endpoint: Endpoint,
     /// Never a public server, which a stream would overload.
     pub to: EndpointAddr,
+    pub meeting: Meeting,
 }
 
 #[derive(Default)]
@@ -110,7 +111,7 @@ pub struct Ways {
 impl Ways {
     pub fn differs(&self, other: &Self) -> bool {
         let key = |w: &Self| {
-            let all = w.all.iter().map(|w| (w.ground.clone(), w.to.clone()));
+            let all = (w.all.iter()).map(|w| (w.ground.clone(), w.to.clone(), w.meeting));
             (all.collect::<Vec<_>>(), w.best.clone(), w.relayed)
         };
         key(self) != key(other)
