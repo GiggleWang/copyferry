@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "copyferry"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "copyferry-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "copyferry-ffi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "copyferry-core",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "copyferry-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "copyferry-core",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "copyferry-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "copyferry-view"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "copyferry-core",
