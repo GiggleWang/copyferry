@@ -477,19 +477,32 @@ fn interrupt(a: &Computer, b: &Computer, cut: &AtomicBool) {
 
 #[test]
 fn a_stream_goes_on_at_once_when_the_only_line_comes_back() {
-    let (a, b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[]);
-    let _sunshine = Sunshine::start(b.ports);
-    b.configure(|s| s.stream = true);
-    until("the stream is ready", || answers(a.ports));
-    let picture = Picture::start(a.ports);
-    picture.went_on("before", 300);
-    let talk = Talk::begin(a.ports);
-    interrupt(&a, &b, &cut);
-    cut.store(false, Ordering::Relaxed);
-    picture.is_back("the road", 500);
-    talk.end();
-    until("connected again", || a.connected() && b.connected());
-    picture.went_on("afterwards", 500);
+    // Which side decides about two sessions depends on the keys.
+    let mut left = vec![true, false];
+    while let Some(smaller) = left.last().copied() {
+        let (a, b, cut) = over_a_road(20_000_000.0, Duration::from_millis(100), &[]);
+        let key = |c: &Computer| *c.key().public().as_bytes();
+        if (key(&a) < key(&b)) != smaller {
+            continue;
+        }
+        left.pop();
+        let _sunshine = Sunshine::start(b.ports);
+        b.configure(|s| s.stream = true);
+        until("the stream is ready", || answers(a.ports));
+        let picture = Picture::start(a.ports);
+        picture.went_on("before", 300);
+        let talk = Talk::begin(a.ports);
+        interrupt(&a, &b, &cut);
+        cut.store(false, Ordering::Relaxed);
+        picture.is_back("the road", 500);
+        until("connected again", || a.connected() && b.connected());
+        // Meanwhile a session that was dialled in the silence replaces the old
+        // one.
+        for _ in 0..3 {
+            picture.went_on("afterwards", 500);
+        }
+        talk.end();
+    }
 }
 
 #[test]

@@ -508,6 +508,8 @@ fn unpairing_while_the_other_side_is_away() {
 
 // Strangers and partners that misbehave
 
+type Control = (iroh::endpoint::SendStream, Lines);
+
 struct Stranger {
     runtime: tokio::runtime::Runtime,
     endpoint: Endpoint,
@@ -582,23 +584,48 @@ impl Stranger {
     }
 
     /// Introduces itself like a computer that is paired.
-    fn enter(&self, conn: &Connection) -> (iroh::endpoint::SendStream, Lines) {
+    fn enter(&self, conn: &Connection) -> Control {
         self.enter_as(conn, &about("evil"))
     }
 
-    fn enter_as(&self, conn: &Connection, who: &About) -> (iroh::endpoint::SendStream, Lines) {
+    fn enter_as(&self, conn: &Connection, who: &About) -> Control {
+        let hello = Hello {
+            version: wire::VERSION,
+            secret: None,
+        };
+        self.introduce(conn, hello, who)
+    }
+
+    fn introduce(&self, conn: &Connection, hello: Hello, who: &About) -> Control {
         self.runtime.block_on(async {
             let (mut tx, rx) = conn.open_bi().await.unwrap();
             let mut rx = Lines::new(rx);
-            let hello = Hello {
-                version: wire::VERSION,
-                secret: None,
-            };
             wire::write(&mut tx, &hello).await.unwrap();
             wire::write(&mut tx, who).await.unwrap();
             wire::read::<Hello>(&mut rx).await.unwrap();
             wire::read::<About>(&mut rx).await.unwrap();
             (tx, rx)
+        })
+    }
+
+    /// Enters a code of this computer, which then has no other partner.
+    fn join(&self, to: &Computer, network: usize) -> (Connection, Control) {
+        let code = Code::parse(&to.code()).unwrap();
+        let conn = self.connect(to, network);
+        let hello = Hello {
+            version: wire::VERSION,
+            secret: Some(code.secret),
+        };
+        let control = self.introduce(&conn, hello, &about("other"));
+        (conn, control)
+    }
+
+    /// Asks whether the other side is there, and waits for the answer.
+    fn ask(&self, control: &mut Control) -> Option<()> {
+        self.runtime.block_on(async {
+            wire::write(&mut control.0, &Message::Ping).await?;
+            while !matches!(wire::read(&mut control.1).await?, Message::Pong) {}
+            Some(())
         })
     }
 
@@ -878,6 +905,66 @@ fn old_news_does_not_replace_newer() {
     let _control = other.enter(&second);
     settle();
     assert_eq!(name(), "new name");
+}
+
+/// The other side may get to know the new session much later. Until then it
+/// has only the old one.
+#[test]
+fn a_session_stays_until_the_next_one_is_heard() {
+    for smaller in [true, false] {
+        let a = Computer::new("a", &Networks::default(), &[1]);
+        // After that, it has a key.
+        a.code();
+        let ours = *a.key().public().as_bytes();
+        let keys = (0..=255).map(|n| SecretKey::from_bytes(&[n; 32]));
+        let mut keys = keys.filter(|k| (ours < *k.public().as_bytes()) == smaller);
+        let other = Stranger::new(keys.next().unwrap());
+        let (first, mut old) = other.join(&a, 1);
+        other.ask(&mut old).unwrap();
+
+        let second = other.connect(&a, 1);
+        let mut new = other.enter_as(&second, &about("other"));
+        settle();
+        assert!(first.close_reason().is_none(), "smaller: {smaller}");
+        other.ask(&mut old).unwrap();
+        // Now the other side has it too.
+        other.ask(&mut new).unwrap();
+        if smaller {
+            until("the old one ends", || first.close_reason().is_some());
+            let why = first.close_reason().unwrap();
+            assert_eq!(code_of(&why), u64::from(wire::close::REPLACED));
+        } else {
+            settle();
+            assert!(first.close_reason().is_none(), "the other side decides");
+        }
+        other.ask(&mut new).unwrap();
+        assert!(second.close_reason().is_none());
+    }
+}
+
+/// Or the tries are used up before a line comes back.
+#[test]
+fn a_copy_is_not_sent_again_on_a_quiet_line() {
+    let a = Computer::new("a", &Networks::default(), &[1]);
+    let other = Stranger::new(SecretKey::generate());
+    let (conn, mut control) = other.join(&a, 1);
+    other.ask(&mut control).unwrap();
+    until("connected", || a.connected());
+    // From now on it says nothing.
+    a.copy_text("once");
+    let copies = Arc::new(Mutex::new(vec![]));
+    other.runtime.spawn({
+        let (conn, copies) = (conn.clone(), copies.clone());
+        async move {
+            while let Ok(copy) = conn.accept_uni().await {
+                copies.lock().unwrap().push(copy);
+            }
+        }
+    });
+    until("it is noticed", || !a.connected());
+    settle();
+    assert!(conn.close_reason().is_none());
+    assert_eq!(copies.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1623,23 +1710,34 @@ fn what_is_copied_during_the_silence_arrives_once() {
 fn a_file_goes_on_after_the_silence() {
     let (a, mut b, cut) = over_a_road(1_000_000.0, Duration::from_millis(100), &[]);
     let content = noise(4_000_000);
-    let silence = |b: &mut Computer, restarts: bool| {
-        let moves = |t: &Transfer| t.state == Moving && t.done > 0;
-        until("on its way", || a.transfers().iter().any(moves));
+    let on_its_way = || {
+        let moving = |t: &Transfer| t.state == Moving && t.done > 0;
+        a.transfers().into_iter().find(moving).map(|t| t.done)
+    };
+    let silence = || {
+        until("on its way", || on_its_way().is_some());
         cut.store(true, Ordering::Relaxed);
         until("it is noticed", || !a.connected());
-        if restarts {
-            b.stop();
-            b.start();
-        }
-        cut.store(false, Ordering::Relaxed);
-        until("connected again", || a.connected() && b.connected());
     };
     a.send(&[&a.file("one", &content)]);
-    silence(&mut b, false);
-    until("it arrives", || a.states() == [Done]);
+    silence();
+    let before = on_its_way().unwrap();
+    assert!(before < 3_000_000, "{before}");
+    cut.store(false, Ordering::Relaxed);
+    // It does not begin anew, also not when the next session replaces this one.
+    let mut done = before;
+    while a.states() != [Done] {
+        if let Some(now) = a.transfers().first().map(|t| t.done) {
+            assert!(now >= done, "{done} and then {now}");
+            done = now;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     a.send(&[&a.file("two", &content)]);
-    silence(&mut b, true);
+    silence();
+    b.stop();
+    b.start();
+    cut.store(false, Ordering::Relaxed);
     until("it arrives after a restart", || a.states() == [Done, Done]);
     assert_eq!(b.files(), ["one", "two"]);
 }

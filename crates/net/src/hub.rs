@@ -794,14 +794,6 @@ impl Hub {
         for old in before {
             self.drop_session(old, close::REPLACED);
         }
-        // Both sides dial, so there may be two. One side decides, or each
-        // could end the one that the other keeps.
-        if *self.key.public().as_bytes() < *id.as_bytes() {
-            let double = |l: &&Live| l.ground == ground;
-            if let Some(old) = self.live.iter().find(double).map(|l| l.id) {
-                self.drop_session(old, close::REPLACED);
-            }
-        }
         if self.live.len() >= MAX_SESSIONS {
             self.drop_session(self.live[0].id, close::REPLACED);
         }
@@ -870,6 +862,10 @@ impl Hub {
         };
         l.pulse.heard(Instant::now());
         l.quiet = false;
+        self.replace_older(id);
+        let Some(l) = self.live.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
         match message {
             Message::Ping => {
                 // It asks without listening.
@@ -885,6 +881,24 @@ impl Hub {
                 let run = l.run;
                 self.learn(About { run, ..about }.tidy());
             }
+        }
+    }
+
+    /// Both sides dial, so there may be two sessions on a line. One side
+    /// decides, or each could end the one that the other keeps. It waits until
+    /// it hears the newer one: before that, the other side may have only the
+    /// older one, and would think that the line is gone.
+    fn replace_older(&mut self, id: u64) {
+        let Some(l) = self.live.iter().find(|l| l.id == id) else {
+            return;
+        };
+        if *self.key.public().as_bytes() >= *l.conn.remote_id().as_bytes() {
+            return;
+        }
+        let older = |o: &&Live| o.ground == l.ground && o.id < id;
+        let older: Vec<_> = self.live.iter().filter(older).map(|o| o.id).collect();
+        for old in older {
+            self.drop_session(old, close::REPLACED);
         }
     }
 
@@ -1213,7 +1227,8 @@ impl Hub {
         if o.on.is_some() {
             return Some(deadline);
         }
-        let Some(l) = self.live.iter_mut().find(|l| Some(l.id) == self.active) else {
+        let in_use = |l: &&mut Live| Some(l.id) == self.active && !l.quiet;
+        let Some(l) = self.live.iter_mut().find(in_use) else {
             return Some(deadline);
         };
         let kind = o.copy.content.kind();
