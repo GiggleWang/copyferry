@@ -81,6 +81,18 @@ impl Guest {
         self.is_offered() && (lately || self.programs.load(Ordering::Relaxed) > 0)
     }
 
+    #[cfg(test)]
+    pub(super) fn pretend_use(&self) {
+        self.offered.send_replace(true);
+        lock(&self.used).replace(Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses(&self, conn: &Connection) -> bool {
+        let current = self.current.borrow();
+        current.as_ref().map(Connection::stable_id) == Some(conn.stable_id())
+    }
+
     /// Gives every address a number of its own.
     fn number(&self, door: &Door, at: SocketAddr) -> u16 {
         let now = Instant::now();
@@ -280,7 +292,7 @@ impl Streams {
         let ways = self.ways.borrow();
         let mut connections = lock(&self.guest.connections);
         connections.retain(|(ground, conn)| {
-            let stays = in_use && ways.all.iter().any(|w| w.ground == *ground);
+            let stays = in_use && ways.meeting(ground).is_some();
             if !stays {
                 end(conn, close::LEAVING, b"");
             }
@@ -334,10 +346,7 @@ impl Streams {
             self.wake.notify_one();
             let since = Instant::now();
             let packets = receive(&conn, |flow, packet| self.bring_home(flow, &packet));
-            let meeting = |ways: &Ways| {
-                let way = ways.all.iter().find(|w| w.ground == ground);
-                way.map(|w| w.meeting)
-            };
+            let meeting = |ways: &Ways| ways.meeting(&ground);
             tokio::select! {
                 () = packets => {}
                 () = outlived(&conn, self.ways.subscribe(), meeting) => {

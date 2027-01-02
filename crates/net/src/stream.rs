@@ -103,6 +103,9 @@ pub struct Way {
 #[derive(Default)]
 pub struct Ways {
     pub all: Vec<Way>,
+    /// Also the lines that need a public server now. Connections on them that
+    /// still have a direct path stay.
+    pub open: Vec<(Ground, Meeting)>,
     /// The one to use.
     pub best: Option<Ground>,
     /// There is only a line through a public server.
@@ -115,7 +118,13 @@ impl Ways {
             let all = (w.all.iter()).map(|w| (w.ground.clone(), w.to.clone(), w.meeting));
             (all.collect::<Vec<_>>(), w.best.clone(), w.relayed)
         };
-        key(self) != key(other)
+        self.open != other.open || key(self) != key(other)
+    }
+
+    /// The session that this line has now.
+    fn meeting(&self, ground: &Ground) -> Option<Meeting> {
+        let line = self.open.iter().find(|(g, _)| g == ground);
+        line.map(|(_, meeting)| *meeting)
     }
 }
 
@@ -568,8 +577,8 @@ mod tests {
         assert_eq!(streams.heard(&ground), 0);
     }
 
-    #[tokio::test]
-    async fn packets_on_a_direct_way_are_heard() {
+    /// Both ends of a connection without a public server.
+    async fn direct() -> (Connection, Connection, [Endpoint; 2]) {
         let open = async |at: &str| {
             let ground = Ground::Tunnel(at.parse().unwrap());
             let key = iroh::SecretKey::generate();
@@ -581,7 +590,12 @@ mod tests {
         let to = EndpointAddr::from_parts(there.id(), [at]);
         let accepted = async { there.accept().await.unwrap().await.unwrap() };
         let (conn, other) = tokio::join!(here.connect(to, ALPN), accepted);
-        let conn = conn.unwrap();
+        (conn.unwrap(), other, [here, there])
+    }
+
+    #[tokio::test]
+    async fn packets_on_a_direct_way_are_heard() {
+        let (conn, other, _ends) = direct().await;
         let streams = Streams::new(Ports::default());
         let ground = Ground::Tunnel("127.0.0.1:1".parse().unwrap());
         lock(&streams.guest.connections).push((ground.clone(), conn.clone()));
@@ -591,5 +605,29 @@ mod tests {
         assert!(streams.heard(&ground) > before);
         let elsewhere = Ground::Tunnel("127.0.0.1:2".parse().unwrap());
         assert_eq!(streams.heard(&elsewhere), 0);
+    }
+
+    /// After a silence the new session may begin through a public server,
+    /// while the connection of the stream works directly.
+    #[tokio::test]
+    async fn a_direct_connection_stays_while_its_line_finds_its_way() {
+        let (conn, _other, _ends) = direct().await;
+        let streams = Arc::new(Streams::new(Ports::default()));
+        let ground = Ground::Tunnel("127.0.0.1:1".parse().unwrap());
+        let meeting = Meeting { id: 2, run: 1 };
+        lock(&streams.guest.connections).push((ground.clone(), conn.clone()));
+        streams.guest.pretend_use();
+        streams.ways.send_modify(|w| {
+            w.open = vec![(ground.clone(), meeting)];
+            w.relayed = true;
+        });
+        assert!(streams.arrange());
+        assert!(conn.close_reason().is_none(), "it was closed");
+        assert!(streams.guest.uses(&conn));
+        assert_eq!(streams.ways.borrow().meeting(&ground), Some(meeting));
+        // The line is gone.
+        streams.ways.send_modify(|w| w.open.clear());
+        streams.arrange();
+        assert!(conn.close_reason().is_some());
     }
 }

@@ -1129,6 +1129,10 @@ impl Hub {
         };
         let ways = Ways {
             all: direct().filter_map(way).collect(),
+            open: self
+                .heads()
+                .map(|l| (l.ground.clone(), l.meeting()))
+                .collect(),
             best,
             relayed: !self.live.is_empty() && direct().next().is_none(),
         };
