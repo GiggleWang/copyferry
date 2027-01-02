@@ -1319,12 +1319,36 @@ fn peer_of(id: EndpointId, about: &About) -> Peer {
 /// Whether it goes through the public server, and how long an answer takes.
 fn quality(conn: &Connection) -> (bool, Duration) {
     let paths = conn.paths();
-    let used = paths.iter().find(|p| p.is_selected());
-    let Some(path) = used.or_else(|| paths.iter().next()) else {
-        return (false, Duration::from_secs(1));
+    let all = paths.iter().map(|p| {
+        let stats = p.stats();
+        PathState {
+            relayed: p.is_relay(),
+            carries: stats.carries_data,
+            rtt: stats.rtt,
+        }
+    });
+    judge(&all.collect::<Vec<_>>())
+}
+
+struct PathState {
+    relayed: bool,
+    /// Whether packets may take it now. Not the same as being selected: a new
+    /// path is selected before it works.
+    carries: bool,
+    rtt: Duration,
+}
+
+fn judge(paths: &[PathState]) -> (bool, Duration) {
+    let find = |carries, relayed| {
+        let mut all = paths.iter();
+        all.find(|p| p.carries == carries && p.relayed == relayed)
     };
-    let relayed = matches!(path.remote_addr(), TransportAddr::Relay(_));
-    (relayed, path.rtt())
+    find(true, true)
+        .or_else(|| find(true, false))
+        // Nothing is sent for now.
+        .or_else(|| find(false, false))
+        .or_else(|| find(false, true))
+        .map_or((false, Duration::from_secs(1)), |p| (p.relayed, p.rtt))
 }
 
 pub fn is_relayed(conn: &Connection) -> bool {
@@ -1384,6 +1408,30 @@ fn is_news(old: &LinkStatus, new: &LinkStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_is_relayed_if_packets_may_take_the_public_server() {
+        let path = |relayed, carries, ms| PathState {
+            relayed,
+            carries,
+            rtt: Duration::from_millis(ms),
+        };
+        let server = |carries| path(true, carries, 90);
+        let direct = |carries| path(false, carries, 9);
+        let judge = |paths: &[PathState]| {
+            let (relayed, rtt) = judge(paths);
+            (relayed, rtt.as_millis())
+        };
+        assert_eq!(judge(&[server(false), direct(true)]), (false, 9));
+        assert_eq!(judge(&[server(true), direct(false)]), (true, 90));
+        // Either may be taken.
+        assert_eq!(judge(&[server(true), direct(true)]), (true, 90));
+        assert_eq!(judge(&[direct(true), server(true)]), (true, 90));
+        // Nothing is sent for now.
+        assert_eq!(judge(&[server(false), direct(false)]), (false, 9));
+        assert_eq!(judge(&[server(false)]), (true, 90));
+        assert_eq!(judge(&[]), (false, 1000));
+    }
 
     #[test]
     fn only_real_changes_are_announced() {

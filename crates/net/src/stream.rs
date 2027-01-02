@@ -11,7 +11,8 @@
 mod guest;
 mod host;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, Bytes, BytesMut};
 use copyferry_core::link::StreamState;
 use iroh::EndpointAddr;
-use iroh::endpoint::{Connection, Endpoint, ReadError};
+use iroh::endpoint::{Connection, Endpoint, Path, PathId, ReadError};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 
@@ -130,6 +131,7 @@ pub struct Streams {
     video: Video,
     /// The number of the next packet that is sent as two halves.
     split: AtomicU16,
+    heard: Mutex<HashMap<Ground, Count<(usize, PathId)>>>,
     host: host::Host,
     guest: guest::Guest,
 }
@@ -143,6 +145,7 @@ impl Streams {
             wake: Notify::default(),
             video: Video::new(),
             split: AtomicU16::new(0),
+            heard: Mutex::default(),
             host: host::Host::default(),
             guest: guest::Guest::default(),
         }
@@ -179,17 +182,26 @@ impl Streams {
         self.host.end_all();
     }
 
-    /// How much has arrived over this ground.
+    /// How much has arrived over this ground, without what came through a
+    /// public server, which says nothing about the direct way.
     pub fn heard(&self, ground: &Ground) -> u64 {
-        [&self.host.connections, &self.guest.connections]
-            .into_iter()
-            .map(|all| {
-                let all = lock(all);
-                let here = all.iter().filter(|(g, _)| g == ground);
-                here.map(|(_, conn)| conn.stats().udp_rx.datagrams)
-                    .sum::<u64>()
-            })
-            .sum()
+        let mut paths = vec![];
+        for all in [&self.host.connections, &self.guest.connections] {
+            for (_, conn) in lock(all).iter().filter(|(g, _)| g == ground) {
+                let open = conn.paths();
+                let direct = open.iter().filter(Path::is_ip);
+                paths.extend(direct.map(|p| {
+                    let arrived = p.stats().udp_rx.datagrams;
+                    ((conn.stable_id(), p.id()), arrived)
+                }));
+            }
+        }
+        let mut heard = lock(&self.heard);
+        if paths.is_empty() {
+            heard.remove(ground);
+            return 0;
+        }
+        heard.entry(ground.clone()).or_default().update(paths)
     }
 
     /// Keeps connections and flows in order, for as long as the program runs.
@@ -421,6 +433,35 @@ async fn join(
     })
 }
 
+/// Counts packets on paths that come and go.
+struct Count<K> {
+    total: u64,
+    /// What each path had counted when we last looked.
+    seen: HashMap<K, u64>,
+}
+
+impl<K> Default for Count<K> {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            seen: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> Count<K> {
+    /// Takes what each path that is open now has counted so far, and returns
+    /// the sum of all there ever were.
+    fn update(&mut self, paths: impl IntoIterator<Item = (K, u64)>) -> u64 {
+        let before = std::mem::take(&mut self.seen);
+        for (path, n) in paths {
+            self.total += n.saturating_sub(before.get(&path).copied().unwrap_or(0));
+            self.seen.insert(path, n);
+        }
+        self.total
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +523,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_path_that_ends_takes_nothing_away() {
+        let mut count = Count::default();
+        assert_eq!(count.update([(1, 100), (2, 5)]), 105);
+        // One is replaced by another, and that one again.
+        assert_eq!(count.update([(2, 5), (3, 20)]), 125);
+        assert_eq!(count.update([(2, 5), (4, 1)]), 126);
+        // Silence.
+        assert_eq!(count.update([(2, 5), (4, 1)]), 126);
+        assert_eq!(count.update([(2, 5)]), 126);
+        assert_eq!(count.update([(2, 6)]), 127);
+    }
+
     #[tokio::test]
     async fn nothing_goes_through_a_public_server() {
         let (map, url, _server) = run_relay_server().await.unwrap();
@@ -505,5 +559,37 @@ mod tests {
         assert!(packets.is_empty());
         let arrived = timeout(Duration::from_secs(1), other.read_datagram()).await;
         assert!(arrived.is_err(), "it was sent");
+        // Nor does it look as if the direct way worked.
+        let streams = Streams::new(Ports::default());
+        let ground = Ground::Tunnel("127.0.0.1:1".parse().unwrap());
+        let on_it = (ground.clone(), conn.clone());
+        lock(&streams.guest.connections).push(on_it);
+        assert!(conn.stats().udp_rx.datagrams > 0);
+        assert_eq!(streams.heard(&ground), 0);
+    }
+
+    #[tokio::test]
+    async fn packets_on_a_direct_way_are_heard() {
+        let open = async |at: &str| {
+            let ground = Ground::Tunnel(at.parse().unwrap());
+            let key = iroh::SecretKey::generate();
+            let reach = crate::ground::Reach::Given;
+            crate::ground::open(&ground, &key, &reach).await.unwrap()
+        };
+        let (here, there) = (open("127.0.0.1:0").await, open("127.0.0.1:0").await);
+        let at = iroh::TransportAddr::Ip(there.bound_sockets()[0]);
+        let to = EndpointAddr::from_parts(there.id(), [at]);
+        let accepted = async { there.accept().await.unwrap().await.unwrap() };
+        let (conn, other) = tokio::join!(here.connect(to, ALPN), accepted);
+        let conn = conn.unwrap();
+        let streams = Streams::new(Ports::default());
+        let ground = Ground::Tunnel("127.0.0.1:1".parse().unwrap());
+        lock(&streams.guest.connections).push((ground.clone(), conn.clone()));
+        let before = streams.heard(&ground);
+        other.send_datagram(Bytes::from_static(b"picture")).unwrap();
+        conn.read_datagram().await.unwrap();
+        assert!(streams.heard(&ground) > before);
+        let elsewhere = Ground::Tunnel("127.0.0.1:2".parse().unwrap());
+        assert_eq!(streams.heard(&elsewhere), 0);
     }
 }

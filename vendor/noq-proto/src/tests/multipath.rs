@@ -1332,6 +1332,72 @@ fn path_scheduling_path_status() -> TestResult {
     Ok(())
 }
 
+/// While a new path is not validated yet, the one used before carries the data,
+/// not any other one that is only a backup.
+#[test]
+fn data_stays_on_its_path_until_the_next_one_works() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let with_port = |mut a: SocketAddr, n| {
+        a.set_port(a.port() + n);
+        a
+    };
+    let (here, there) = (
+        pair.routes.as_basic().client_addr,
+        pair.routes.as_basic().server_addr,
+    );
+    let servers = [0, 1, 2].map(|n| with_port(there, n));
+    pair.routes =
+        ManyToManyRouting::simple_symmetric([0, 1, 2].map(|n| with_port(here, n)), servers).into();
+    let to = |n: usize| FourTuple::from_remote(servers[n]);
+    let carrying = |pair: &mut ConnPair| -> Vec<PathId> {
+        let all = pair.conn(Client).paths();
+        let mut carries = |p: &PathId| pair.path_stats(Client, *p).unwrap().carries_data;
+        all.into_iter().filter(|p| carries(p)).collect()
+    };
+    fn send(pair: &mut ConnPair, on: PathId, what: &str) -> TestResult {
+        let all = pair.conn(Client).paths();
+        let count = |pair: &mut ConnPair| -> Vec<(PathId, u64)> {
+            let mut sent = |p: &PathId| pair.path_stats(Client, *p).unwrap().frame_tx.stream;
+            all.iter().map(|p| (*p, sent(p))).collect()
+        };
+        let before = count(pair);
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, stream).write(b"data")?;
+        pair.drive_client();
+        for ((path, before), (_, after)) in before.into_iter().zip(count(pair)) {
+            assert_eq!(after > before, path == on, "{what}: {path}");
+        }
+        Ok(())
+    }
+
+    let backup = PathId::ZERO;
+    let first = pair.open_path(Client, to(1), PathStatus::Available)?;
+    pair.set_path_status(Client, backup, PathStatus::Backup)?;
+    pair.drive();
+    assert_eq!(carrying(&mut pair), [first]);
+    send(&mut pair, first, "one is available")?;
+    pair.drive();
+
+    // The same order as in iroh.
+    let next = pair.open_path(Client, to(2), PathStatus::Available)?;
+    pair.set_path_status(Client, first, PathStatus::Backup)?;
+    assert_eq!(carrying(&mut pair), [first]);
+    send(&mut pair, first, "the next one is not validated")?;
+    pair.drive();
+    assert_eq!(carrying(&mut pair), [next]);
+    send(&mut pair, next, "the next one works")?;
+    pair.drive();
+
+    // Any other one is better than none.
+    pair.set_path_status(Client, next, PathStatus::Backup)?;
+    pair.close_path(Client, next, 0u8.into())?;
+    pair.close_path(Client, first, 0u8.into())?;
+    assert_eq!(carrying(&mut pair), [backup]);
+    send(&mut pair, backup, "only the backup is left")?;
+    Ok(())
+}
+
 #[test]
 fn stream_affinity_overrides_backup_status() -> TestResult {
     let _guard = subscribe();

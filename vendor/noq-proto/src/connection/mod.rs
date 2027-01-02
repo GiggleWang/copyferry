@@ -308,6 +308,10 @@ pub struct Connection {
     /// [`Connection::local_cid_state`] since some of this has to be kept around for some
     /// time after a path is abandoned.
     abandoned_paths: AbandonedPaths,
+    /// The path that was the last one to lose [`PathStatus::Available`].
+    ///
+    /// It goes on carrying data until another one is available and validated.
+    last_available: Option<PathId>,
 
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
@@ -439,6 +443,7 @@ impl Connection {
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
             abandoned_paths: Default::default(),
+            last_available: None,
 
             n0_nat_traversal: Default::default(),
             qlog,
@@ -848,6 +853,7 @@ impl Connection {
         let path = self
             .path_mut(path_id)
             .ok_or(SetPathStatusError::ClosedPath)?;
+        let path_is_validated = path.validated;
         let prev = match path.status.local_update(status) {
             Some(prev) => {
                 self.spaces[SpaceId::Data]
@@ -858,6 +864,9 @@ impl Connection {
             }
             None => path.local_status(),
         };
+        if prev == PathStatus::Available && status == PathStatus::Backup && path_is_validated {
+            self.last_available = Some(path_id);
+        }
         Ok(prev)
     }
 
@@ -1185,19 +1194,24 @@ impl Connection {
     /// doc comment. Maybe that should change. Eventually we'll refactor things for this
     /// panic to go away.
     fn scheduling_info(&self, path_id: PathId) -> PathSchedulingInfo {
-        // Such a space is preferred for SpaceKind::Data frames.
-        let have_validated_status_available_space = self.paths.iter().any(|(path_id, path)| {
+        let is_usable = |path_id: &PathId, path: &PathState| {
             self.remote_cids.contains_key(path_id)
                 && !self.abandoned_paths.contains(path_id)
                 && path.data.validated
-                && path.data.local_status() == PathStatus::Available
+        };
+
+        // Such a space is preferred for SpaceKind::Data frames.
+        let have_validated_status_available_space = self.paths.iter().any(|(path_id, path)| {
+            is_usable(path_id, path) && path.data.local_status() == PathStatus::Available
         });
 
         // Such a space is able to send SpaceKind::Data frames.
-        let have_validated_space = self.paths.iter().any(|(path_id, path)| {
-            self.remote_cids.contains_key(path_id)
-                && !self.abandoned_paths.contains(path_id)
-                && path.data.validated
+        let have_validated_space = self.paths.iter().any(|(id, path)| is_usable(id, path));
+
+        // Without an available space, the one that was available last is preferred.
+        let stand_in = self.last_available.filter(|id| {
+            let path = self.paths.get(id);
+            path.is_some_and(|path| is_usable(id, path))
         });
 
         let is_handshaking = self.is_handshaking();
@@ -1221,7 +1235,10 @@ impl Connection {
         let status_allows_data = is_handshaking
             || match status {
                 PathStatus::Available => true,
-                PathStatus::Backup => !have_validated_status_available_space,
+                PathStatus::Backup => {
+                    !have_validated_status_available_space
+                        && stand_in.is_none_or(|id| id == path_id)
+                }
             };
 
         // CONNECTION_CLOSE is allowed to be sent on a non-validated
@@ -2710,6 +2727,8 @@ impl Connection {
         stats.cwnd = path.data.congestion.window();
         stats.bandwidth_estimate = path.data.congestion.metrics().bandwidth_estimate;
         stats.current_mtu = path.data.mtud.current_mtu();
+        let info = self.scheduling_info(path_id);
+        stats.carries_data = info.can_send_data && info.status_allows_data;
         Some(stats)
     }
 
