@@ -28,8 +28,9 @@ thiserror = "2"
 toml = "1"
 unicode-segmentation = "1"
 
-# The first takes packets that are hundreds behind, the second marks those of a
-# stream as video. The originals can't.
+# The first takes packets that are hundreds behind, keeps data on its path until
+# the next one works, and lets a connection keep packets off some paths. The
+# second marks those of a stream as video. The originals can't.
 [patch.crates-io]
 noq-proto = { path = "vendor/noq-proto" }
 noq-udp = { path = "vendor/noq-udp" }

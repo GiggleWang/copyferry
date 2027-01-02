@@ -4,6 +4,7 @@ use crate::connection::RttEstimator;
 use crate::{Duration, Instant};
 use alloc::{boxed::Box, sync::Arc};
 use core::any::Any;
+use core::net::SocketAddr;
 
 mod bbr3;
 mod cubic;
@@ -119,6 +120,15 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
             send_quantum: None,
             bandwidth_estimate: None,
         }
+    }
+
+    /// Whether application datagrams may be sent to this address
+    ///
+    /// Each path has a controller of its own. Where this is `false`, datagrams wait for a path
+    /// where it is not. Everything else is sent as usual.
+    #[allow(unused_variables)]
+    fn allows_datagrams(&self, remote: SocketAddr) -> bool {
+        true
     }
 
     /// Duplicate the controller's state

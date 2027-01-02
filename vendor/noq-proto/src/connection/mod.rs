@@ -6166,6 +6166,7 @@ impl Connection {
         scheduling_info: &PathSchedulingInfo,
         builder: &mut PacketBuilder<'a, 'b>,
     ) {
+        let allows_datagrams = self.allows_datagrams(path_id);
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
@@ -6603,6 +6604,7 @@ impl Connection {
         while !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
+            && allows_datagrams
             && builder.frame_space_remaining() > Datagram::SIZE_BOUND
             && space_id == SpaceId::Data
         {
@@ -7074,7 +7076,7 @@ impl Connection {
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.
         let other = self.streams.can_send_any_stream_data()
-            || self.datagrams.outgoing.can_send_1rtt(max_size);
+            || self.datagrams.outgoing.can_send_1rtt(max_size) && self.allows_datagrams(path_id);
 
         // All `false` fields are set in PacketSpace::can_send.
         SendableFrames {
@@ -7084,6 +7086,12 @@ impl Connection {
             space_specific,
             other,
         }
+    }
+
+    /// Whether application datagrams may take this path, or wait for another one.
+    fn allows_datagrams(&self, path_id: PathId) -> bool {
+        let path = self.path_data(path_id);
+        path.congestion.allows_datagrams(path.network_path.remote())
     }
 
     /// Terminate the connection instantly, without sending a close packet

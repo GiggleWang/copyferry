@@ -1,18 +1,19 @@
 //! Tests for multipath
 
 use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
-use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
+use core::{any::Any, net::SocketAddr, num::NonZeroU32, time::Duration};
 use std::dbg;
 
 use assert_matches::assert_matches;
 use testresult::TestResult;
 use tracing::info;
 
+use crate::congestion::{Controller, ControllerFactory};
 use crate::connection::timer::{PathTimer, Timer};
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
     LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
-    ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
+    Instant, ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
     ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
@@ -1395,6 +1396,84 @@ fn data_stays_on_its_path_until_the_next_one_works() -> TestResult {
     pair.close_path(Client, first, 0u8.into())?;
     assert_eq!(carrying(&mut pair), [backup]);
     send(&mut pair, backup, "only the backup is left")?;
+    Ok(())
+}
+
+/// Sends datagrams to all addresses but one.
+#[derive(Debug, Clone)]
+struct PickyController {
+    forbidden: SocketAddr,
+}
+
+impl Controller for PickyController {
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64, _: u64) {}
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        1 << 20
+    }
+
+    fn allows_datagrams(&self, remote: SocketAddr) -> bool {
+        remote != self.forbidden
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        1 << 20
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for PickyController {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Self::clone(&self))
+    }
+}
+
+/// Datagrams wait for a path that their controller allows. Everything else does not, and the
+/// connection falls silent in between.
+#[test]
+fn datagrams_wait_for_a_path_that_is_allowed() -> TestResult {
+    let _guard = subscribe();
+    let other = |mut a: SocketAddr| {
+        a.set_port(a.port() + 1);
+        a
+    };
+    let (here, forbidden) = (Pair::CLIENT_ADDR, Pair::SERVER_ADDR);
+    let allowed = FourTuple::from_remote(other(forbidden));
+    let mut cfg = TransportConfig::default();
+    cfg.congestion_controller_factory(Arc::new(PickyController { forbidden }));
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(cfg)
+        .enable_multipath()
+        .connect();
+    let routes = ([here, other(here)], [forbidden, other(forbidden)]);
+    pair.routes = ManyToManyRouting::simple_symmetric(routes.0, routes.1).into();
+    let sent = |pair: &mut ConnPair| pair.stats(Client).udp_tx.datagrams;
+
+    pair.datagrams(Client).send(b"waits"[..].into(), true)?;
+    let before = sent(&mut pair);
+    assert!(!pair.drive_bounded(100), "busy with nothing to send");
+    assert_eq!(sent(&mut pair), before);
+    assert_eq!(pair.datagrams(Server).recv(), None);
+
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).write(b"does not")?;
+    pair.drive();
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+    assert_eq!(pair.datagrams(Server).recv(), None);
+
+    pair.open_path(Client, allowed, PathStatus::Available)?;
+    pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
+    pair.drive();
+    assert_eq!(pair.datagrams(Server).recv().as_deref(), Some(&b"waits"[..]));
     Ok(())
 }
 

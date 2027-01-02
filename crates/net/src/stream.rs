@@ -103,8 +103,9 @@ pub struct Way {
 #[derive(Default)]
 pub struct Ways {
     pub all: Vec<Way>,
-    /// Also the lines that need a public server now. Connections on them that
-    /// still have a direct path stay.
+    /// Also the lines that need a public server now. Connections on them stay,
+    /// because they may have a direct path still, or again soon. Without one
+    /// they carry no picture and no sound.
     pub open: Vec<(Ground, Meeting)>,
     /// The one to use.
     pub best: Option<Ground>,
@@ -477,6 +478,8 @@ mod tests {
     use iroh::endpoint::presets;
     use iroh::tls::CaTlsConfig;
     use iroh::{RelayMode, test_utils::run_relay_server};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UdpSocket;
     use tokio::time::timeout;
 
     #[test]
@@ -629,5 +632,121 @@ mod tests {
         streams.ways.send_modify(|w| w.open.clear());
         streams.arrange();
         assert!(conn.close_reason().is_some());
+    }
+
+    /// Passes packets on between a new address, which it returns, and this one
+    /// until it is cut.
+    async fn road(to: SocketAddr, cut: Arc<AtomicBool>) -> SocketAddr {
+        let near = UdpSocket::bind("[::1]:0").await.unwrap();
+        let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = near.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut there, mut back) = ([0; PACKET], [0; PACKET]);
+            let mut from = at;
+            loop {
+                tokio::select! {
+                    Ok((n, a)) = near.recv_from(&mut there) => {
+                        from = a;
+                        if !cut.load(Ordering::Relaxed) {
+                            let _ = far.send_to(&there[..n], to).await;
+                        }
+                    }
+                    Ok((n, _)) = far.recv_from(&mut back) => {
+                        if !cut.load(Ordering::Relaxed) {
+                            let _ = near.send_to(&back[..n], from).await;
+                        }
+                    }
+                }
+            }
+        });
+        at
+    }
+
+    /// Nor what still waits when the direct way is given up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waits_does_not_take_the_public_server() {
+        let (map, url, _server) = run_relay_server().await.unwrap();
+        // One has only IPv6 and the other only IPv4, so the road is the only
+        // direct way.
+        let open = |at: &'static str| {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Custom(map.clone()))
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                .alpns(crate::ground::alpns())
+                .clear_ip_transports()
+                .bind_addr(at)
+                .unwrap()
+                .bind()
+        };
+        let (here, there) = (
+            open("[::1]:0").await.unwrap(),
+            open("127.0.0.1:0").await.unwrap(),
+        );
+        there.online().await;
+        let cut = Arc::new(AtomicBool::new(false));
+        let road = road(there.bound_sockets()[0], cut.clone()).await;
+        let to = EndpointAddr::new(there.id())
+            .with_relay_url(url)
+            .with_ip_addr(road);
+        let quickly = crate::ground::transport()
+            .default_path_max_idle_timeout(Duration::from_secs(2))
+            .default_path_keep_alive_interval(Duration::from_millis(500));
+        let options = iroh::endpoint::ConnectOptions::new()
+            .with_transport_config(crate::steady::Switch::on().prepare(quickly));
+        let accepted = async {
+            let incoming = there.accept().await.unwrap();
+            crate::session::accept(&there, incoming).await.unwrap()
+        };
+        let dialled = async {
+            let conn = here.connect_with_opts(to, ALPN, options).await.unwrap();
+            conn.await.unwrap()
+        };
+        let (conn, other) = tokio::join!(dialled, accepted);
+        let both = || {
+            let has = |c: &Connection, relay| c.paths().iter().any(|p| p.is_relay() == relay);
+            let ready = |c: &Connection| has(c, true) && has(c, false) && !is_relayed(c);
+            ready(&conn) && ready(&other)
+        };
+        let until = async |what: &str, condition: &dyn Fn() -> bool| {
+            let begin = Instant::now();
+            while !condition() {
+                assert!(begin.elapsed().as_secs() < 15, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        until("both ways are open", &both).await;
+        let streams = Streams::new(Ports::default());
+        let send = |n: usize| {
+            for _ in 0..n {
+                let mut packets = vec![Bytes::from_static(&[7; 1000])];
+                streams.send(&other, &mut packets);
+            }
+        };
+        send(1);
+        let first = timeout(Duration::from_secs(5), conn.read_datagram()).await;
+        assert!(first.is_ok_and(|p| p.is_ok()), "it goes directly");
+
+        cut.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // More than may be on its way.
+        for _ in 0..120 {
+            send(100);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!is_relayed(&other), "nobody knows yet");
+        assert!(other.datagram_send_buffer_space() < 100_000, "many wait");
+        until("the direct way is given up", &|| is_relayed(&other)).await;
+        let arrived = timeout(Duration::from_secs(2), conn.read_datagram()).await;
+        assert!(arrived.is_err(), "the public server got some");
+        // Everything else may take it, and nobody is busy with what waits.
+        let question = async {
+            let (mut tx, _rx) = other.open_bi().await.unwrap();
+            tx.write_u16(47989).await.unwrap();
+            let (_tx, mut rx) = conn.accept_bi().await.unwrap();
+            tokio::io::AsyncReadExt::read_u16(&mut rx).await.unwrap()
+        };
+        let question = timeout(Duration::from_secs(5), question).await;
+        assert_eq!(question, Ok(47989));
     }
 }

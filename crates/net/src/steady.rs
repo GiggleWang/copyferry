@@ -1,12 +1,15 @@
 //! Connections that do not slow down when packets are lost. A stream chooses
 //! its own rate and repairs small losses. Slowing down would only make its
 //! packets wait here, for hundreds of milliseconds.
-
+//!
+//! Their packets also never take a public server, not even those that wait
+//! while the direct path is given up.
 //!
 //! The side that dials knows what the connection is for. The other side learns
 //! it only after the handshake, so there each connection gets a switch.
 
 use std::any::Any;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -23,6 +26,17 @@ const WINDOW: u64 = 8 << 20;
 const WAITING: usize = 2 << 20;
 /// Programs connect to the streaming host this many times at once.
 const STREAMS: u32 = 64;
+
+/// iroh gives every way that is not an IP address one from this network, which
+/// exists only inside the program: fd15:70a:510b::/48.
+const NOT_DIRECT: [u8; 6] = [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b];
+
+fn is_direct(remote: SocketAddr) -> bool {
+    match remote.ip() {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(ip) => !ip.octets().starts_with(&NOT_DIRECT),
+    }
+}
 
 /// Makes one connection steady once it is on.
 #[derive(Clone, Default)]
@@ -75,7 +89,7 @@ impl Switched {
     }
 }
 
-/// Passes everything on, and changes only the window.
+/// Passes everything on, and changes only the window and where packets go.
 impl Controller for Switched {
     fn on_sent(&mut self, now: Instant, bytes: u64, largest_pn: u64) {
         self.usual.on_sent(now, bytes, largest_pn);
@@ -146,6 +160,10 @@ impl Controller for Switched {
         } else {
             self.usual.window()
         }
+    }
+
+    fn allows_datagrams(&self, remote: SocketAddr) -> bool {
+        !self.is_steady() || is_direct(remote)
     }
 
     fn metrics(&self) -> ControllerMetrics {
